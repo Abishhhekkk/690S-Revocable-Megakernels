@@ -1816,6 +1816,19 @@ extern "C" void
 
   // Initialize worker queue last task id
   // Each worker now maintains a local and a remote worker queue
+  // Allocate persistent revocation control state.
+  global_runtime_config.revocation_control =
+      gpu_malloc<RevocationControl>(sizeof(RevocationControl));
+  cudaError_t revocation_init_err =
+      cudaMemset(global_runtime_config.revocation_control,
+                 0,
+                 sizeof(RevocationControl));
+  if (revocation_init_err != cudaSuccess) {
+    throw std::runtime_error(
+        std::string("Failed to initialize revocation control: ") +
+        cudaGetErrorString(revocation_init_err));
+  }
+
   global_runtime_config.worker_queue_last_ready_task_id =
       gpu_malloc<unsigned long long int>((num_workers * 2) *
                                          sizeof(unsigned long long int));
@@ -2058,6 +2071,8 @@ extern "C" cudaError_t wait_persistent_kernel() {
 }
 
 extern "C" void finalize_persistent_kernel() {
+  gpu_free(global_runtime_config.revocation_control);
+  global_runtime_config.revocation_control = nullptr;
   gpu_free(global_runtime_config.worker_queue_last_ready_task_id);
   gpu_free(global_runtime_config.sched_queue_last_ready_event_id);
   gpu_free(global_runtime_config.sched_queue_next_free_event_id);

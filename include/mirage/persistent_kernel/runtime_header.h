@@ -409,7 +409,22 @@ struct alignas(16) TaskDesc {
   FullTaskDesc::TaskMetadata task_metadata;
 };
 
+enum class RevocationState : int {
+  RUNNING = 0,
+  REVOKE_REQUESTED = 1,
+  SCHEDULERS_STOPPED = 2,
+  REVOKED = 3
+};
+
+struct RevocationControl {
+  int state;
+  int schedulers_stopped;
+  int workers_stopped;
+};
+
 struct RuntimeConfig {
+  RevocationControl *revocation_control;
+
   int num_workers, num_local_schedulers, num_remote_schedulers, num_graphs;
   int num_gpus, my_gpu_id;
   int num_events;
