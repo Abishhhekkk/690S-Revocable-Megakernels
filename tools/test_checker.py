@@ -38,6 +38,14 @@ class CleanRuns(unittest.TestCase):
         rep = checker.check(recs, g)
         self.assertTrue(rep.ok, rep.errors)
 
+    def test_helper_launch_with_unique_slots(self):
+        # Helper blocks log launch_id 100 and worker slots >= the main worker count.
+        recs = simulate(TOY_GRAPH, workers=4)
+        recs["launch_id"][4:] = 100
+        recs["worker_id"][4:] += 4
+        rep = checker.check(recs, TOY_GRAPH)
+        self.assertTrue(rep.ok, rep.errors)
+
     def test_ties_are_accepted(self):
         recs = simulate(TOY_GRAPH, workers=1)  # back-to-back on one worker => start == end ties
         rep = checker.check(recs, TOY_GRAPH)
@@ -68,6 +76,15 @@ class PlantedBugs(unittest.TestCase):
 
     def test_worker_overlap(self):
         rep = checker.check(synth.plant_worker_overlap(self.clean), self.g)
+        self.assertIn("worker_overlap", cats(rep))
+
+    def test_worker_slot_collision_across_launches(self):
+        # A helper block (launch 100) that reuses the slot of a worker that is
+        # still running in the main kernel (launch 0) must be flagged.
+        recs = synth.plant_worker_overlap(self.clean)
+        i = synth._find(recs, 0, 1)
+        recs[i]["launch_id"] = 100
+        rep = checker.check(recs, self.g)
         self.assertIn("worker_overlap", cats(rep))
 
     def test_cross_step_violation(self):

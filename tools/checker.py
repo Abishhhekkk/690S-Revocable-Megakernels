@@ -9,7 +9,9 @@ counters:
   2. dependencies   start(task) >= end(dep) for every edge (ties allowed, see below)
   3. cross-step     step s+1 sources start after step s sinks end (if enabled)
   4. sanity         unknown ids/steps, unfinished tasks (end==0), end < start,
-                    log overflow, and one worker running two tasks at once
+                    log overflow, and one worker slot running two tasks at once
+                    (checked across launches, so a helper block (B4) that reuses a
+                    live worker's slot is caught)
 
 Tie rule: %globaltimer is coarse, so end(dep) == start(task) is ACCEPTED. A
 violation is start(task) + tolerance_ns < end(dep). Ties are only counted and
@@ -185,19 +187,24 @@ def check(records, graph, tolerance_ns=0):
                                 f"step {step} task {tid} started {e - s} ns before "
                                 f"step {step - 1} task {sk} ended")
 
-    # ---- 4. one worker cannot run two tasks at the same time -----------
+    # ---- 4. one worker slot cannot run two tasks at the same time -------
+    # Keyed by worker slot ACROSS launches: the main kernel and a helper launch
+    # (B4) run at the same time, so a helper block that reused a live worker's
+    # slot would overlap with it. Sequential reuse (resume after a full yield)
+    # is fine because those tasks do not overlap in time.
     per_worker = defaultdict(list)
     for r in records:
         if r["end_ns"] != 0:
-            per_worker[(int(r["launch_id"]), int(r["worker_id"]))].append(
-                (int(r["start_ns"]), int(r["end_ns"]), int(r["step"]), int(r["task_id"])))
-    for (launch, worker), spans in per_worker.items():
+            per_worker[int(r["worker_id"])].append(
+                (int(r["start_ns"]), int(r["end_ns"]), int(r["step"]), int(r["task_id"]),
+                 int(r["launch_id"])))
+    for worker, spans in per_worker.items():
         spans.sort()
         for a, b in zip(spans, spans[1:]):
             if b[0] + tolerance_ns < a[1]:
                 rep.err("worker_overlap",
-                        f"launch {launch} worker {worker}: step {a[2]} task {a[3]} and "
-                        f"step {b[2]} task {b[3]} overlap")
+                        f"worker slot {worker}: step {a[2]} task {a[3]} (launch {a[4]}) and "
+                        f"step {b[2]} task {b[3]} (launch {b[4]}) overlap")
 
     # ---- summary info ---------------------------------------------------
     launches = sorted({int(x) for x in records["launch_id"]}) if len(records) else []
