@@ -1,7 +1,7 @@
 // B3/B4 test: partial yield and capacity restore on the toy megakernel.
 //
 //   toy_partial_yield [--mode M] [--chains C] [--layers L] [--task-cycles N]
-//                     [--release K] [--delay-ms D] [--urgent-cycles U] [--prefix P]
+//                     [--release K] [--delay-ms D] [--pause-ms P] [--urgent-cycles U] [--prefix P]
 //
 // The workload is C independent chains of L dependent tasks (a "background
 // decode"). While it runs, the host asks for K workers to be released, a stub
@@ -126,6 +126,7 @@ struct Args {
     unsigned long long task_cycles = 10000000ULL;
     int release = 0;                         // 0 = num_sms - 8
     int delay_ms = 40;
+    int pause_ms = 0;   // host pause between a full yield and its resume
     unsigned long long urgent_cycles = 20000000ULL;
     int yields = 3;                          // repeated_yield: number of full yields
     std::string inject = "";                 // B2 fault injection (needs -DB2_INJECTION)
@@ -151,6 +152,7 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--task-cycles") a.task_cycles = strtoull(next(), nullptr, 10);
         else if (k == "--release") a.release = atoi(next());
         else if (k == "--delay-ms") a.delay_ms = atoi(next());
+        else if (k == "--pause-ms") a.pause_ms = atoi(next());
         else if (k == "--urgent-cycles") a.urgent_cycles = strtoull(next(), nullptr, 10);
         else if (k == "--yields") a.yields = atoi(next());
         else if (k == "--inject") a.inject = next();
@@ -765,7 +767,11 @@ int main(int argc, char** argv) {
             }
 #endif
 
-            prepare_scheduler_resume<<<1, 1>>>(device_control, num_sms);
+            if (args.pause_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(args.pause_ms));
+            }
+
+            prepare_scheduler_resume<<<1, 1>>>(device_control, num_sms, device_queue);
 
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaDeviceSynchronize());

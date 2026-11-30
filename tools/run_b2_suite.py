@@ -33,6 +33,8 @@ CLEAN = [
     ("race_full", []),
     ("over_release", []),
     ("full_yield", []),
+    # pause longer than the 5 s watchdog between yield and resume: must not trip it
+    ("full_yield", ["--pause-ms", "6000"]),
     # long enough that every yield lands before the workload ends (critical path = layers x task time)
     ("repeated_yield", ["--yields", "4", "--chains", "16", "--layers", "80"]),
 ]

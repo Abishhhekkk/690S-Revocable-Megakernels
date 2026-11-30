@@ -447,7 +447,8 @@ int main() {
 
     prepare_scheduler_resume<<<1, 1>>>(
         device_control,
-        num_sms
+        num_sms,
+        device_queue
     );
 
     CUDA_CHECK(cudaGetLastError());

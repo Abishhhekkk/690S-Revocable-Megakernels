@@ -401,9 +401,15 @@ __global__ void helper_scheduler(
 
 __global__ void prepare_scheduler_resume(
     SchedulerControl* control,
-    int num_workers
+    int num_workers,
+    TaskQueue* queue
 ) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
+
+        // Restart the watchdog clock: the pause between yield and resume is not
+        // a stall, and without this a pause longer than the timeout trips it.
+        queue->last_progress_time = get_global_time();
+        queue->watchdog_triggered = 0;
 
         control->yielded_workers = 0;
         control->yield_requested = 0;
