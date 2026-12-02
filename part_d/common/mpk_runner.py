@@ -66,6 +66,14 @@ class KernelCfg:
         return max(16, self.batch * -(-self.max_seq // PAGE_SIZE))
 
 
+def kernel_dir(cache, cfg: KernelCfg, model_name):
+    """Cache directory for a compiled kernel. Keyed by everything baked in at compile time,
+    so changing the model, batch, tokens, length or worker count never reuses a stale kernel."""
+    tag = (f"{cfg.name}__{model_name.split('/')[-1]}_b{cfg.batch}_t{cfg.batch_tokens}"
+           f"_s{cfg.max_seq}_w{cfg.num_workers}_k{cfg.num_schedulers}")
+    return os.path.join(cache, tag)
+
+
 @dataclass
 class Shared:
     """Loaded ONCE per process and shared by every kernel in it."""

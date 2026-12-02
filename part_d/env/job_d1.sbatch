@@ -21,6 +21,7 @@ MPK_A3="${MPK_A3:-$HOME/mirage-a3}"
 CACHE="${CACHE:-$PWD/kernel_cache}"
 K_LIST="${K_LIST:-16 32 48}"
 MODEL="${MODEL:-Qwen/Qwen3-1.7B}"
+BG_BATCHES="${BG_BATCHES:-8}"   # e.g. "1 8": batch 1 is deterministic, so T4a is a full bit-exact check
 
 module load cuda/12.8 conda/latest
 [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env" || true
@@ -50,10 +51,18 @@ else
   echo "SANITY OK"
 fi
 
-echo; echo "========== stage 1: D1 compile (already-compiled kernels are skipped) =========="
-python d1_urgent/urgent_path.py compile --model "$MODEL" --cache "$CACHE" --k-list $K_LIST
+echo; echo "========== CPU test (fake MPK, planted bugs must fail) =========="
+python tests/run_d1_fake.py | tail -n 3
+for m in A_shared_kv B_no_yield C_no_resume; do
+  if python tests/run_d1_fake.py "$m" > /dev/null 2>&1; then echo "planted bug $m NOT caught"; else echo "planted bug $m caught"; fi
+done
 
-echo; echo "========== stage 2: D1 run =========="
-python d1_urgent/urgent_path.py run --model "$MODEL" --cache "$CACHE" --k-list $K_LIST \
-    --trials "${TRIALS:-10}" --yields-per-trial "${YIELDS:-4}"
+for B in $BG_BATCHES; do
+echo; echo "========== stage 1: D1 compile, background batch $B (cached kernels are skipped) =========="
+python d1_urgent/urgent_path.py compile --model "$MODEL" --cache "$CACHE" --k-list $K_LIST --bg-batch "$B"
+
+echo; echo "========== stage 2: D1 run, background batch $B =========="
+python d1_urgent/urgent_path.py run --model "$MODEL" --cache "$CACHE" --k-list $K_LIST --bg-batch "$B" \
+    --trials "${TRIALS:-10}" --yields-per-trial "${YIELDS:-4}" --out "results/d1_run_bg$B.json"
+done
 echo "################ done $(date)"

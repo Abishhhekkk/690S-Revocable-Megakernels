@@ -19,7 +19,7 @@ from math import comb
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
-from common.mpk_runner import KernelCfg, MPKKernel, allocate_kv_cache, load_shared  # noqa: E402
+from common.mpk_runner import KernelCfg, MPKKernel, allocate_kv_cache, kernel_dir, load_shared  # noqa: E402
 
 BG_PROMPT = "."
 URGENT_PROMPT = "The capital of France is"
@@ -58,8 +58,8 @@ def main():
     ur_cfg = KernelCfg("urgent", batch=1, batch_tokens=8, max_seq=a.urgent_seq)
     shared = load_shared(a.model, bg_cfg)
     _, ur_kv = allocate_kv_cache(shared, ur_cfg)
-    ur = MPKKernel(shared, ur_cfg, ur_kv).load(os.path.join(a.cache, "urgent"))
-    bg = MPKKernel(shared, bg_cfg).load(os.path.join(a.cache, "background"))
+    ur = MPKKernel(shared, ur_cfg, ur_kv).load(kernel_dir(a.cache, ur_cfg, a.model))
+    bg = MPKKernel(shared, bg_cfg).load(kernel_dir(a.cache, bg_cfg, a.model))
     tok = shared.tokenizer
 
     def urgent():
