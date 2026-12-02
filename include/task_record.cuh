@@ -15,9 +15,11 @@ struct TaskRecord {
     uint64_t end_ns;     // %globaltimer when the task body finished (0 = never finished)
     uint32_t task_id;    // node id inside one step's task graph
     uint32_t step;       // decode step / iteration index
-    uint32_t launch_id;  // 0 = main kernel, then relaunches and helper launches
+    uint32_t launch_id;  // main kernel / resume epoch: 0, 1, 2, ... (host bumps it before each
+                         // resume); helper blocks (B4) log 100 + epoch
     uint32_t sm_id;      // %smid of the executing block
-    uint32_t worker_id;  // logical worker (blockIdx.x in the toy kernel)
+    uint32_t worker_id;  // unique worker slot: blockIdx.x for the main kernel, and
+                         // num_main_workers + k for the k-th helper block (B4)
     uint32_t reserved;   // padding / future flags
 };
 static_assert(sizeof(TaskRecord) == 40, "TaskRecord layout changed; update checker.py");
@@ -49,7 +51,11 @@ __device__ __forceinline__ uint32_t read_smid() {
 // or 0xFFFFFFFF if logging is off or the buffer is full.
 // Called once per task execution, right after the task was claimed (state
 // READY -> RUNNING) and immediately before the body runs.
-__device__ __forceinline__ uint32_t log_task_begin(uint32_t task_id, uint64_t start_ns) {
+// worker_slot defaults to blockIdx.x (main-kernel workers); helper blocks pass their
+// claimed slot. launch_offset is 0 for the main kernel and 100 for helper blocks.
+__device__ __forceinline__ uint32_t log_task_begin(uint32_t task_id, uint64_t start_ns,
+                                                   uint32_t worker_slot = 0xFFFFFFFFu,
+                                                   uint32_t launch_offset = 0) {
     TaskLog* log = g_task_log;
     if (log == nullptr) return 0xFFFFFFFFu;
 
@@ -61,9 +67,9 @@ __device__ __forceinline__ uint32_t log_task_begin(uint32_t task_id, uint64_t st
     r->end_ns    = 0;                 // stays 0 if the task never finishes (hang)
     r->task_id   = task_id;
     r->step      = log->step;
-    r->launch_id = log->launch_id;
+    r->launch_id = log->launch_id + launch_offset;
     r->sm_id     = read_smid();
-    r->worker_id = blockIdx.x;
+    r->worker_id = (worker_slot == 0xFFFFFFFFu) ? (uint32_t)blockIdx.x : worker_slot;
     r->reserved  = 0;
     return slot;
 }
@@ -78,7 +84,8 @@ __device__ __forceinline__ void log_task_end(uint32_t slot, uint64_t end_ns) {
 
 #else  // ENABLE_TASK_LOG not defined: compile to nothing
 
-__device__ __forceinline__ uint32_t log_task_begin(uint32_t, uint64_t) { return 0xFFFFFFFFu; }
+__device__ __forceinline__ uint32_t log_task_begin(uint32_t, uint64_t, uint32_t = 0xFFFFFFFFu,
+                                                   uint32_t = 0) { return 0xFFFFFFFFu; }
 __device__ __forceinline__ void     log_task_end(uint32_t, uint64_t) {}
 
 #endif  // ENABLE_TASK_LOG

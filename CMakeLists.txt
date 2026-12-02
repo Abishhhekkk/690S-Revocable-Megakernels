@@ -33,3 +33,24 @@ endif()
 set_target_properties(toy_megakernel PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
 )
+
+# ---------------------------------------------------------------------------
+# B3/B4/B2: partial yield, helper restore, and the validation suite.
+# Needs the task log (the checker reads it), so only built when ENABLE_TASK_LOG=ON.
+#
+#   toy_partial_yield     normal build (5 s watchdog). Clean runs: all must PASS.
+#   toy_partial_yield_b2  fault-injection build (-DB2_INJECTION, 0.3 s watchdog).
+#                         Use ONLY through tools/run_b2_suite.py; never for real runs.
+# ---------------------------------------------------------------------------
+if(ENABLE_TASK_LOG)
+    add_executable(toy_partial_yield src/partial_yield_test.cu)
+    target_include_directories(toy_partial_yield PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(toy_partial_yield PRIVATE ENABLE_TASK_LOG)
+    set_target_properties(toy_partial_yield PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+
+    add_executable(toy_partial_yield_b2 src/partial_yield_test.cu)
+    target_include_directories(toy_partial_yield_b2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(toy_partial_yield_b2 PRIVATE
+        ENABLE_TASK_LOG B2_INJECTION WATCHDOG_TIMEOUT_NS=300000000ULL)
+    set_target_properties(toy_partial_yield_b2 PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+endif()

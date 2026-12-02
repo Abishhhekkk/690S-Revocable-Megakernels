@@ -6,7 +6,11 @@
 #include "scheduler_control.cuh"
 #include "task_record.cuh"
 
+// Overridable with -DWATCHDOG_TIMEOUT_NS=... (the B2 fault-injection build uses 0.3 s so a
+// deliberately broken run ends quickly, well under the Windows 2 s GPU timeout).
+#ifndef WATCHDOG_TIMEOUT_NS
 #define WATCHDOG_TIMEOUT_NS 5000000000ULL
+#endif
 
 // =============================================================
 // GPU GLOBAL TIMER
@@ -74,19 +78,23 @@ __device__ inline void register_worker_yield(
     SchedulerControl* control
 ) {
     cuda::atomic_ref<int, cuda::thread_scope_system>
-        yielded(control->yielded_workers);
-
-    cuda::atomic_ref<int, cuda::thread_scope_system>
         status(control->status);
 
-    int previous = yielded.fetch_add(
-        1,
-        cuda::memory_order_acq_rel
-    );
+    // B3/B4: "last worker out" must account for workers released by a partial
+    // yield and for helper blocks that joined, so it is decided under the
+    // control lock: live = total + helpers - released - yielded.
+    // With no partial yield and no helpers this is the original rule
+    // (the last of total_workers workers reports YIELDED).
+    control_lock(control);
+
+    int yielded = control_get(control->yielded_workers) + 1;
+    control_set(control->yielded_workers, yielded);
+
+    int live_after = control_live_workers(control);
 
     // The final worker reports YIELDED only if the
     // scheduler has not already completed or failed.
-    if (previous + 1 == control->total_workers) {
+    if (live_after == 0) {
 
         int expected = SCHEDULER_RUNNING;
 
@@ -97,28 +105,27 @@ __device__ inline void register_worker_yield(
             cuda::memory_order_acquire
         );
     }
+
+    control_unlock(control);
 }
 
 // =============================================================
 // PERSISTENT GPU SCHEDULER WITH YIELD SUPPORT
 // =============================================================
 
-__global__ void persistent_scheduler(
+// The worker loop below is shared by the main kernel (persistent_scheduler) and
+// by B4 helper blocks (helper_scheduler); both wrappers follow this function.
+// `slot` is the worker's unique slot: blockIdx.x for the main kernel,
+// total_workers + k for the k-th helper block.
+__device__ void worker_loop(
     Task* tasks,
     int num_tasks,
     TaskQueue* queue,
     int* completed_count,
-    SchedulerControl* control
+    SchedulerControl* control,
+    int slot
 ) {
-    // Preserve the existing shared-memory residency strategy.
-    extern __shared__ unsigned char residency_smem[];
-
-    (void)residency_smem;
-
-    // One active worker thread per block.
-    if (threadIdx.x != 0) {
-        return;
-    }
+    const bool is_helper = slot >= control->total_workers;
 
     cuda::atomic_ref<int, cuda::thread_scope_system>
         yield_flag(control->yield_requested);
@@ -145,7 +152,11 @@ __global__ void persistent_scheduler(
         unsigned long long last_progress =
             atomicAdd(&queue->last_progress_time, 0ULL);
 
-        if (now - last_progress > WATCHDOG_TIMEOUT_NS) {
+        // `last_progress` can be newer than `now` (another worker finished a task
+        // between the two reads); without the first test the unsigned subtraction
+        // wraps around and the watchdog fires spuriously.
+        if (now > last_progress &&
+            now - last_progress > WATCHDOG_TIMEOUT_NS) {
 
             atomicExch(&queue->watchdog_triggered, 1);
 
@@ -164,6 +175,16 @@ __global__ void persistent_scheduler(
         if (yield_flag.load(cuda::memory_order_acquire)) {
 
             register_worker_yield(control);
+            return;
+        }
+
+        // -----------------------------------------------------
+        // 2b. PARTIAL YIELD (B3): this worker holds no task, so it
+        //     can leave without touching queues or dependency
+        //     counters. The remaining workers keep running.
+        // -----------------------------------------------------
+
+        if (try_partial_release(control)) {
             return;
         }
 
@@ -233,7 +254,9 @@ __global__ void persistent_scheduler(
 
         unsigned long long t_start = get_global_time();
         task->start_time = t_start;
-        uint32_t log_slot = log_task_begin((uint32_t)task_id, t_start);  // no-op unless ENABLE_TASK_LOG
+        uint32_t log_slot = log_task_begin((uint32_t)task_id, t_start,
+                                           (uint32_t)slot,
+                                           is_helper ? 100u : 0u);  // no-op unless ENABLE_TASK_LOG
 
         unsigned long long start = clock64();
 
@@ -317,19 +340,86 @@ __global__ void persistent_scheduler(
 }
 
 // =============================================================
+// KERNEL ENTRY POINTS
+// =============================================================
+
+// Main persistent kernel: one block per SM, launched cooperatively.
+__global__ void persistent_scheduler(
+    Task* tasks,
+    int num_tasks,
+    TaskQueue* queue,
+    int* completed_count,
+    SchedulerControl* control
+) {
+    // Preserve the existing shared-memory residency strategy.
+    extern __shared__ unsigned char residency_smem[];
+
+    (void)residency_smem;
+
+    // One active worker thread per block.
+    if (threadIdx.x != 0) {
+        return;
+    }
+
+    worker_loop(tasks, num_tasks, queue, completed_count, control,
+                (int)blockIdx.x);
+}
+
+// B4: small helper launch that restores capacity after a partial yield. It joins
+// the same task queue and dependency counters as the main kernel. Launch it with
+// the same dynamic shared memory as the main kernel (so it needs a free SM) on a
+// non-blocking stream. A helper that cannot join (kernel not RUNNING, full yield
+// requested) exits immediately without touching any task.
+__global__ void helper_scheduler(
+    Task* tasks,
+    int num_tasks,
+    TaskQueue* queue,
+    int* completed_count,
+    SchedulerControl* control
+) {
+    extern __shared__ unsigned char residency_smem[];
+
+    (void)residency_smem;
+
+    if (threadIdx.x != 0) {
+        return;
+    }
+
+    int slot = try_register_helper(control);
+
+    if (slot < 0) {
+        return;
+    }
+
+    worker_loop(tasks, num_tasks, queue, completed_count, control, slot);
+}
+
+// =============================================================
 // PREPARE SCHEDULER FOR RESUME
 // Does NOT reset tasks, queue, or completed_count.
 // =============================================================
 
 __global__ void prepare_scheduler_resume(
     SchedulerControl* control,
-    int num_workers
+    int num_workers,
+    TaskQueue* queue
 ) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
+
+        // Restart the watchdog clock: the pause between yield and resume is not
+        // a stall, and without this a pause longer than the timeout trips it.
+        queue->last_progress_time = get_global_time();
+        queue->watchdog_triggered = 0;
 
         control->yielded_workers = 0;
         control->yield_requested = 0;
         control->total_workers = num_workers;
+
+        // B3/B4 bookkeeping starts fresh for the new launch epoch.
+        control->lock = 0;
+        control->release_pending = 0;
+        control->released_workers = 0;
+        control->helper_workers = 0;
 
         control->resume_generation++;
         control->error_code = 0;
