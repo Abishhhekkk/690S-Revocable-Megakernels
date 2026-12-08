@@ -902,7 +902,6 @@ if __name__ == "__main__":
                 "num_workers": num_workers,
                 "num_local_schedulers": num_schedulers,
                 "num_remote_schedulers": 0,
-                "yield_delays_ms": args.a5_yield_delays_ms,
             },
         )
     if not args.use_mirage:
