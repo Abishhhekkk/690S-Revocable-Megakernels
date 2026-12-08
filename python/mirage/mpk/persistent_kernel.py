@@ -165,7 +165,7 @@ static PyObject *wait_func(PyObject *self, PyObject *args) {
                  cudaGetErrorString(err));
     return NULL;
   }
-  Py_RETURN_NONE;
+  return PyBool_FromLong(persistent_kernel_was_revoked_after_wait());
 }
 
 static PyObject *enable_task_logging_func(PyObject *self, PyObject *args) {
@@ -3668,9 +3668,9 @@ class PersistentKernel:
         """Request revocation of the persistent GPU kernel."""
         self.request_revocation_func()
 
-    def wait(self) -> None:
-        """Block until both persistent GPU streams have exited."""
-        self.wait_func()
+    def wait(self) -> bool:
+        """Wait for both streams; return True if stopped by revocation."""
+        return bool(self.wait_func())
 
     def enable_task_logging(self, capacity: int) -> None:
         """Enable a bounded per-task log before launching the kernel.
