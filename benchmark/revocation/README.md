@@ -63,10 +63,10 @@ print(summary)
 
 The delay is the active run interval before each revocation request. Choose an
 interval that is shorter than the workload's remaining runtime; if the kernel
-finishes first, the trial is not a meaningful yield/resume sample. The A4
-runtime currently does not expose a host-side “revocation completed” result
-separate from normal completion, so verify that the run actually yielded (for
-example, confirm checkpointed resume behavior) before accepting its metrics. The harness
+finishes first, the trial is not a meaningful yield/resume sample. The A5 harness checks the boolean returned by `wait()` and marks the trial
+failed if the kernel completed normally instead of stopping for revocation.
+Do not include failed trials in the reported medians; retain them in the JSONL
+file as failure evidence. The harness
 writes baseline, yield/resume, paired-overhead, and summary records as JSONL.
 It also records GPU/Python/Torch versions and the checked-out Git revision.
 Keep the complete JSONL file, including failures, as the A5 dataset for Vijay.
