@@ -16,14 +16,13 @@ reference.
 """
 import json
 import os
-import runpy
 import sys
 import time
 
 import numpy as np
 
 
-def run(stem, yields, gap_ms, pause_ms, script, script_args, random_gap=False):
+def run(stem, yields, gap_ms, pause_ms, script, script_args, random_gap=False, prompt_len=1):
     import random
     import mirage.mpk.persistent_kernel as pkm
     rng = random.Random(0)
@@ -68,9 +67,20 @@ def run(stem, yields, gap_ms, pause_ms, script, script_args, random_gap=False):
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
     sys.argv = [script] + script_args
+    src = open(script).read()
+    if prompt_len > 1:
+        # run_batch_perf.py hardcodes a 1-token prompt; swap in prompt_len
+        # deterministic tokens (same setup as MPK's demo.py otherwise).
+        old = ('    assert prompt_len == 1, f"Expected 1-token prompt, got {prompt_len} tokens"\n')
+        assert old in src, "run_batch_perf.py prompt code changed"
+        src = src.replace(old, (
+            "    _text = ' '.join(f'Item {i}: the quick brown fox jumps over the lazy dog.' for i in range(4000))\n"
+            f"    _ids = tokenizer([_text], return_tensors='pt').input_ids[:, :{prompt_len}].to(model.device)\n"
+            "    model_inputs['input_ids'] = _ids\n    model_inputs.input_ids = _ids\n"
+            "    prompt_len = _ids.shape[-1]\n"))
     sys.setprofile(grab)
     try:
-        runpy.run_path(script, run_name="__main__")
+        exec(compile(src, script, "exec"), {"__name__": "__main__", "__file__": script})
     finally:
         sys.setprofile(None)
 
@@ -79,6 +89,7 @@ def run(stem, yields, gap_ms, pause_ms, script, script_args, random_gap=False):
     np.save(stem + ".tokens.npy", tokens)
     ok = [e for e in events if "yield_ms" in e]
     summary = {"yield_mode": os.environ.get("MPK_YIELD_MODE", "task"),
+               "prompt_len": prompt_len,
                "yields_requested": yields, "yields_done": len(ok),
                "gap_ms": gap_ms, "pause_ms": pause_ms,
                "steps": steps.tolist(), "events": events}
@@ -134,10 +145,12 @@ def main():
     ap.add_argument("--yields", type=int, default=0)
     ap.add_argument("--gap-ms", type=float, default=250)
     ap.add_argument("--pause-ms", type=float, default=20)
+    ap.add_argument("--prompt-len", type=int, default=1,
+                    help="prompt tokens (>1 exercises chunked prefill)")
     ap.add_argument("--random-gap", action="store_true",
                     help="gap uniform in [0.5, 1.5] x gap-ms (samples every phase of a step)")
     a = ap.parse_args(sys.argv[2:i])
-    run(a.stem, a.yields, a.gap_ms, a.pause_ms, sys.argv[i + 1], sys.argv[i + 2:], a.random_gap)
+    run(a.stem, a.yields, a.gap_ms, a.pause_ms, sys.argv[i + 1], sys.argv[i + 2:], a.random_gap, a.prompt_len)
 
 
 if __name__ == "__main__":

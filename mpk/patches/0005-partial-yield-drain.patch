@@ -1,0 +1,398 @@
+diff --git a/include/mirage/persistent_kernel/persistent_kernel.cuh b/include/mirage/persistent_kernel/persistent_kernel.cuh
+index d6edc752..d885274e 100644
+--- a/include/mirage/persistent_kernel/persistent_kernel.cuh
++++ b/include/mirage/persistent_kernel/persistent_kernel.cuh
+@@ -1112,6 +1112,26 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+             break;
+           }
+ 
++          // Partial yield: once the scheduler has fenced this worker it will
++          // push nothing more. Re-read the tails after the acquire so every
++          // task pushed before the fence is seen, then leave when all are done.
++          if (config.worker_release != nullptr &&
++              ld_acquire_sys_i32(&config.worker_release[worker_id]) ==
++                  static_cast<int>(WorkerRelease::FENCED)) {
++            bool drained = true;
++            for (int i = 0; i < num_worker_queues; i++) {
++              if (next_task_pos[i] <
++                  ld_acquire_gpu_u64(&config.worker_queue_last_ready_task_id
++                                          [worker_queue_ids[i]])) {
++                drained = false;
++              }
++            }
++            if (drained) {
++              should_exit_worker = 2;
++              break;
++            }
++          }
++
+           __nanosleep(10);
+         }
+         if (!should_exit_worker) {
+@@ -1127,6 +1147,12 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+           atomicExch(&config.worker_states[worker_id],
+                      static_cast<int>(ParticipantState::STOPPED));
+         }
++        if (threadIdx.x == 0 && should_exit_worker == 2) {
++          // The per-task checkpoint already holds next_task_pos.
++          __threadfence();
++          st_release_sys_i32(&config.worker_release[worker_id],
++                             static_cast<int>(WorkerRelease::RELEASED));
++        }
+         return;
+       }
+       int num_loaded_tasks =
+@@ -1395,6 +1421,36 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+   }
+ }
+ 
++// Partial yield: fence workers the host asked to release. A scheduler always
++// keeps at least one of its workers, so its queue can never be orphaned.
++// Returns the updated fenced mask (bit k = worker my_first_worker + k).
++__device__ __forceinline__ unsigned long long
++    fence_released_workers(RuntimeConfig const &config,
++                           int first_worker,
++                           int num_my_workers,
++                           unsigned long long fenced_mask) {
++  for (int k = 0; k < num_my_workers; k++) {
++    if ((fenced_mask >> k) & 1ull) {
++      continue;
++    }
++    int *flag = &config.worker_release[first_worker + k];
++    if (ld_acquire_sys_i32(flag) != static_cast<int>(WorkerRelease::REQUESTED)) {
++      continue;
++    }
++    unsigned long long all = (num_my_workers >= 64)
++                                 ? ~0ull
++                                 : ((1ull << num_my_workers) - 1ull);
++    if (__popcll(all & ~fenced_mask) <= 1) {
++      continue; // last worker of this scheduler: refuse, request stays pending
++    }
++    fenced_mask |= 1ull << k;
++    // Every earlier push used a release atomic, so the worker sees its final
++    // tail after acquiring FENCED.
++    st_release_sys_i32(flag, static_cast<int>(WorkerRelease::FENCED));
++  }
++  return fenced_mask;
++}
++
+ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+                                                   int offset) {
+   int const num_schedulers =
+@@ -1519,7 +1575,26 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+     __threadfence();
+     checkpoint->acknowledged = 1;
+ 
++    // Partial yield state. On resume the host has cleared every release flag,
++    // so the mask restarts empty; a fresh launch also clears them.
++    bool const can_release = config.worker_release != nullptr &&
++                             sched_id < config.num_local_schedulers;
++    int const num_my_workers = static_cast<int>(my_last_worker - my_first_worker);
++    unsigned long long fenced_mask = 0;
++#define MPK_SKIP_FENCED_WORKERS()                                              \
++  while (((fenced_mask >> (next_worker - my_first_worker)) & 1ull)) {         \
++    next_worker =                                                              \
++        (next_worker == my_last_worker - 1) ? my_first_worker : next_worker + 1; \
++  }
++#define MPK_REFRESH_RELEASES()                                                 \
++  if (can_release) {                                                           \
++    fenced_mask = fence_released_workers(                                      \
++        config, my_first_worker, num_my_workers, fenced_mask);                 \
++    MPK_SKIP_FENCED_WORKERS();                                                 \
++  }
++
+     while (true) {
++      MPK_REFRESH_RELEASES();
+       if (get_revocation_state(config) >=
+           static_cast<int>(RevocationState::REVOKE_REQUESTED)) {
+         for (int i = 0; i < 2; i++) {
+@@ -1568,6 +1643,7 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+             static_cast<int>(RevocationState::REVOKE_REQUESTED)) {
+           break;
+         }
++        MPK_REFRESH_RELEASES();
+ 
+         if (cur_event_pos[queue_idx] < last_event_pos[queue_idx]) {
+           if (config.scheduler_states != nullptr) {
+@@ -1660,6 +1736,7 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+ #endif
+           next_worker = (next_worker == my_last_worker - 1) ? my_first_worker
+                                                             : next_worker + 1;
++          MPK_SKIP_FENCED_WORKERS();
+         }
+       } else if (e.event_type == EVENT_LAUNCH_DEPENDENT_TASKS) {
+         iteration_num = iteration_num + 1;
+@@ -1713,6 +1790,7 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+               next_worker = (next_worker == my_last_worker - 1)
+                                 ? my_first_worker
+                                 : next_worker + 1;
++          MPK_SKIP_FENCED_WORKERS();
+             }
+           }
+         }
+@@ -1763,6 +1841,7 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+ #endif
+           next_worker = (next_worker == my_last_worker - 1) ? my_first_worker
+                                                             : next_worker + 1;
++          MPK_SKIP_FENCED_WORKERS();
+         }
+       }
+       cur_event_pos[queue_idx] += 1;
+@@ -2137,6 +2216,22 @@ extern "C" void
+           sizeof(WorkerCheckpoint) * num_workers);
+   global_runtime_config.worker_states =
+       gpu_malloc<int>(sizeof(int) * num_workers);
++  // MPK_PARTIAL_YIELD=0 disables partial yield (null flags: no extra checks).
++  {
++    char const *py = std::getenv("MPK_PARTIAL_YIELD");
++    bool const enable = !(py != nullptr && std::string(py) == "0");
++    global_runtime_config.worker_release = nullptr;
++    if (enable) {
++      global_runtime_config.worker_release =
++          gpu_malloc<int>(sizeof(int) * num_workers);
++      if (cudaMemset(global_runtime_config.worker_release,
++                     0,
++                     sizeof(int) * num_workers) != cudaSuccess) {
++        throw std::runtime_error("Failed to initialize worker release flags");
++      }
++    }
++    printf("MPK partial yield: %s\n", enable ? "on" : "off");
++  }
+   global_runtime_config.scheduler_states =
+       gpu_malloc<int>(sizeof(int) * num_schedulers);
+   global_runtime_config.scheduler_worker_queue_cursors =
+@@ -2350,6 +2445,18 @@ static cudaError_t launch_persistent_kernel_impl(cudaStream_t default_stream,
+   // cudaGetDevice(&device);
+   // int sm_count;
+   // cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
++  // Every launch, fresh or resumed, starts with all workers; a released
++  // worker rejoins on resume (it restores from its own checkpoint).
++  if (global_runtime_config.worker_release != nullptr) {
++    cudaError_t release_err =
++        cudaMemsetAsync(global_runtime_config.worker_release,
++                        0,
++                        sizeof(int) * global_runtime_config.num_workers,
++                        default_stream);
++    if (release_err != cudaSuccess) {
++      return release_err;
++    }
++  }
+   //  Prepare next persistent kernel by resetting queue pointers
+   if (!resume) {
+     int end_of_task_graph_event_pos = global_runtime_config.num_events - 1;
+@@ -2619,6 +2726,55 @@ extern "C" cudaError_t wait_persistent_kernel() {
+   return err;
+ }
+ 
++// Partial yield: ask the given workers to leave once their queues drain.
++// The scheduler that owns each worker fences it; a scheduler never gives up
++// its last worker, so such a request stays REQUESTED.
++extern "C" cudaError_t request_worker_release(int const *worker_ids, int n) {
++  std::lock_guard<std::mutex> lock(revocation_mutex);
++  if (!persistent_kernel_running || revocation_requested ||
++      global_runtime_config.worker_release == nullptr) {
++    return cudaErrorInvalidValue;
++  }
++  for (int i = 0; i < n; i++) {
++    if (worker_ids[i] < 0 || worker_ids[i] >= global_runtime_config.num_workers) {
++      return cudaErrorInvalidValue;
++    }
++  }
++  static int const requested = static_cast<int>(WorkerRelease::REQUESTED);
++  for (int i = 0; i < n; i++) {
++    cudaError_t err = cudaMemcpyAsync(
++        &global_runtime_config.worker_release[worker_ids[i]],
++        &requested,
++        sizeof(int),
++        cudaMemcpyHostToDevice,
++        revocation_stream);
++    if (err != cudaSuccess) {
++      return err;
++    }
++  }
++  return cudaStreamSynchronize(revocation_stream);
++}
++
++// Copy the WorkerRelease state of every worker into out[num_workers].
++extern "C" cudaError_t get_worker_release_states(int *out) {
++  if (global_runtime_config.worker_release == nullptr) {
++    return cudaErrorInvalidValue;
++  }
++  cudaError_t err = cudaMemcpyAsync(out,
++                                    global_runtime_config.worker_release,
++                                    sizeof(int) * global_runtime_config.num_workers,
++                                    cudaMemcpyDeviceToHost,
++                                    revocation_stream);
++  if (err != cudaSuccess) {
++    return err;
++  }
++  return cudaStreamSynchronize(revocation_stream);
++}
++
++extern "C" int persistent_kernel_num_workers() {
++  return global_runtime_config.num_workers;
++}
++
+ extern "C" bool persistent_kernel_checkpoint_available() {
+   std::lock_guard<std::mutex> lock(revocation_mutex);
+   return persistent_kernel_checkpoint_valid;
+@@ -2633,6 +2789,10 @@ extern "C" void finalize_persistent_kernel() {
+   global_runtime_config.worker_checkpoints = nullptr;
+   gpu_free(global_runtime_config.worker_states);
+   global_runtime_config.worker_states = nullptr;
++  if (global_runtime_config.worker_release != nullptr) {
++    gpu_free(global_runtime_config.worker_release);
++  }
++  global_runtime_config.worker_release = nullptr;
+   gpu_free(global_runtime_config.scheduler_states);
+   global_runtime_config.scheduler_states = nullptr;
+ 
+diff --git a/include/mirage/persistent_kernel/runtime_header.h b/include/mirage/persistent_kernel/runtime_header.h
+index d2fee621..f48bb01c 100644
+--- a/include/mirage/persistent_kernel/runtime_header.h
++++ b/include/mirage/persistent_kernel/runtime_header.h
+@@ -423,6 +423,16 @@ enum class ParticipantState : int {
+   STOPPED = 3
+ };
+ 
++// Partial yield: per-worker release handshake. The host requests, the owning
++// scheduler fences (stops pushing to that worker), and the worker exits once
++// its queue is empty, freeing its SM while the rest of the kernel keeps going.
++enum class WorkerRelease : int {
++  NONE = 0,
++  REQUESTED = 1,
++  FENCED = 2,
++  RELEASED = 3
++};
++
+ struct RevocationControl {
+   int state;
+   int schedulers_stopped;
+@@ -450,6 +460,7 @@ struct RuntimeConfig {
+   SchedulerCheckpoint *scheduler_checkpoints;
+   WorkerCheckpoint *worker_checkpoints;
+   int *worker_states;
++  int *worker_release; // WorkerRelease per worker (partial yield)
+   int *scheduler_states;
+   unsigned long long *scheduler_worker_queue_cursors;
+   int resume_mode;
+diff --git a/python/mirage/mpk/persistent_kernel.py b/python/mirage/mpk/persistent_kernel.py
+index 13008b0d..384bd956 100644
+--- a/python/mirage/mpk/persistent_kernel.py
++++ b/python/mirage/mpk/persistent_kernel.py
+@@ -179,6 +179,48 @@ static PyObject *request_revocation_func(PyObject *self, PyObject *args) {
+   Py_RETURN_NONE;
+ }
+ 
++static PyObject *request_worker_release_func(PyObject *self, PyObject *args) {
++  PyObject *py_ids;
++  if (!PyArg_ParseTuple(args, "O", &py_ids) || !PyList_Check(py_ids)) {
++    PyErr_SetString(PyExc_TypeError, "expected a list of worker ids");
++    return NULL;
++  }
++  Py_ssize_t n = PyList_Size(py_ids);
++  std::vector<int> ids(n);
++  for (Py_ssize_t i = 0; i < n; i++) {
++    ids[i] = (int)PyLong_AsLong(PyList_GetItem(py_ids, i));
++  }
++  if (PyErr_Occurred()) return NULL;
++  cudaError_t err = request_worker_release(ids.data(), (int)n);
++  if (err != cudaSuccess) {
++    PyErr_Format(PyExc_RuntimeError,
++                 "worker release request failed: %s",
++                 cudaGetErrorString(err));
++    return NULL;
++  }
++  Py_RETURN_NONE;
++}
++
++static PyObject *worker_release_states_func(PyObject *self, PyObject *args) {
++  int n = persistent_kernel_num_workers();
++  std::vector<int> states(n);
++  cudaError_t err;
++  Py_BEGIN_ALLOW_THREADS
++  err = get_worker_release_states(states.data());
++  Py_END_ALLOW_THREADS
++  if (err != cudaSuccess) {
++    PyErr_Format(PyExc_RuntimeError,
++                 "reading worker release states failed: %s",
++                 cudaGetErrorString(err));
++    return NULL;
++  }
++  PyObject *out = PyList_New(n);
++  for (int i = 0; i < n; i++) {
++    PyList_SetItem(out, i, PyLong_FromLong(states[i]));
++  }
++  return out;
++}
++
+ static PyObject *wait_func(PyObject *self, PyObject *args) {
+   cudaError_t err;
+   Py_BEGIN_ALLOW_THREADS
+@@ -239,6 +281,8 @@ static PyMethodDef ModuleMethods[] = {
+   {"resume_func", resume_func, METH_VARARGS, "resume persistent kernel"},
+   {"request_revocation_func", request_revocation_func, METH_NOARGS, "request persistent kernel revocation"},
+   {"wait_func", wait_func, METH_NOARGS, "wait for persistent kernel"},
++  {"request_worker_release_func", request_worker_release_func, METH_VARARGS, "partial yield: release workers"},
++  {"worker_release_states_func", worker_release_states_func, METH_NOARGS, "partial yield: per-worker release state"},
+   {"checkpoint_available_func", checkpoint_available_func, METH_NOARGS, "check for a resumable checkpoint"},
+   {"finalize_func", finalize_func, METH_VARARGS, "finalize persistent kernel"},
+   {"load_i32_acquire", load_i32_acquire, METH_VARARGS, "acquire-load int32"},
+@@ -3437,6 +3481,8 @@ class PersistentKernel:
+         self.wait_func = getattr(mod, "wait_func")
+         self.checkpoint_available_func = getattr(mod, "checkpoint_available_func")
+         self.request_revocation_func = getattr(mod, "request_revocation_func")
++        self.request_worker_release_func = getattr(mod, "request_worker_release_func", None)
++        self.worker_release_states_func = getattr(mod, "worker_release_states_func", None)
+         self.finalize_func = getattr(mod, "finalize_func")
+         self.load_i32_acquire = getattr(mod, "load_i32_acquire")
+         self.store_i32_release = getattr(mod, "store_i32_release")
+@@ -3574,6 +3620,8 @@ class PersistentKernel:
+         self.wait_func = getattr(mod, "wait_func")
+         self.checkpoint_available_func = getattr(mod, "checkpoint_available_func")
+         self.request_revocation_func = getattr(mod, "request_revocation_func")
++        self.request_worker_release_func = getattr(mod, "request_worker_release_func", None)
++        self.worker_release_states_func = getattr(mod, "worker_release_states_func", None)
+         self.finalize_func = getattr(mod, "finalize_func")
+         self.load_i32_acquire = getattr(mod, "load_i32_acquire")
+         self.store_i32_release = getattr(mod, "store_i32_release")
+@@ -3704,6 +3752,39 @@ class PersistentKernel:
+         if not self._checkpoint_ready:
+             raise RuntimeError("persistent kernel stopped without a resumable checkpoint")
+ 
++    def release_workers(self, worker_ids) -> None:
++        """Partial yield: ask these workers to exit once their queues drain.
++
++        The rest of the kernel keeps running. Each worker's scheduler stops
++        feeding it; a scheduler never releases its last worker. Released
++        workers rejoin on the next resume() (or fresh launch).
++        """
++        if not self._kernel_running:
++            raise RuntimeError("persistent kernel is not running")
++        if self.request_worker_release_func is None:
++            raise RuntimeError("this kernel was built without partial yield")
++        self.request_worker_release_func([int(w) for w in worker_ids])
++
++    def worker_release_states(self):
++        """Per-worker state: 0 none, 1 requested, 2 fenced, 3 released (SM free)."""
++        return self.worker_release_states_func()
++
++    def partial_yield(self, worker_ids, timeout_s: float = 10.0, poll_s: float = 50e-6):
++        """Release worker_ids and block until all have exited. Returns seconds taken."""
++        import time
++
++        ids = [int(w) for w in worker_ids]
++        t0 = time.perf_counter()
++        self.release_workers(ids)
++        while True:
++            states = self.worker_release_states_func()
++            if all(states[w] == 3 for w in ids):
++                return time.perf_counter() - t0
++            if time.perf_counter() - t0 > timeout_s:
++                stuck = [w for w in ids if states[w] != 3]
++                raise RuntimeError(f"partial yield timed out; not released: {stuck[:8]}")
++            time.sleep(poll_s)
++
+     def wait(self) -> None:
+         """Wait until the kernel has drained after revocation or completed normally."""
+         requested = self._revocation_requested
