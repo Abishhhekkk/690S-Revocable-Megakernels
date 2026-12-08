@@ -2386,6 +2386,12 @@ extern "C" cudaError_t wait_persistent_kernel() {
   return cudaSuccess;
 }
 
+// True only when wait() observed a revocation stop (rather than normal graph
+// completion). This lets benchmark callers reject requests issued too late.
+extern "C" int persistent_kernel_was_revoked_after_wait() {
+  return global_runtime_config.resume_mode ? 1 : 0;
+}
+
 extern "C" cudaError_t enable_persistent_kernel_task_logging(
     unsigned long long capacity) {
   if (capacity == 0 || !persistent_kernel_waited) {
