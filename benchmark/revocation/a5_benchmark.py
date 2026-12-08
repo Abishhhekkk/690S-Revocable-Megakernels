@@ -228,6 +228,10 @@ class A5Benchmark:
         """Write paired baseline/yield-resume trials and return summary stats."""
         if repeats < 1:
             raise ValueError("repeats must be at least one")
+        if self.reset_inputs is None:
+            raise ValueError(
+                "paired A5 measurements require reset_inputs to restore the same decode input"
+            )
         delays = tuple(yield_delays_ms)
         baselines = []
         overheads = []
