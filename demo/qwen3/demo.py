@@ -4,7 +4,7 @@ from safetensors.torch import load_model
 import torch
 import torch.distributed as dist
 import argparse
-import os, json
+import os, json, hashlib
 
 from models.qwen3_shard_loader import Qwen3ShardLoader
 from mirage.mpk.base_dynamic_shard_loader import ShardType
@@ -898,7 +898,22 @@ if __name__ == "__main__":
                 "rank": rank,
                 "world_size": world_size,
                 "prompt_tokens": int(prompt_lengths[0].item()),
+                "prompt_sha256": hashlib.sha256(args.prompt.encode("utf-8")).hexdigest(),
                 "max_new_tokens": output_len,
+                "max_num_batched_tokens": args.max_num_batched_tokens,
+                "max_num_batched_requests": args.max_num_batched_requests,
+                "page_size": args.page_size,
+                "max_num_pages": args.max_num_pages,
+                "ignore_eos": args.ignore_eos,
+                "do_sample": args.do_sample,
+                "seed": args.seed,
+                "temperature": args.temperature,
+                "top_p": args.top_p,
+                "top_k": args.top_k,
+                "spec_decode": args.spec_decode,
+                "spec_length": args.spec_length,
+                "use_cutlass_kernel": args.use_cutlass_kernel,
+                "split_kv_cache": args.split_kv_cache,
                 "num_workers": num_workers,
                 "num_local_schedulers": num_schedulers,
                 "num_remote_schedulers": 0,
