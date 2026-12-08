@@ -33,7 +33,9 @@ output-equivalence checks.
 
 After compiling the `mpk` object in your Qwen3 demo, run the harness around
 that object. Pass a `reset_inputs` callback that restores the same prompt and
-decode metadata before every baseline and yield/resume trial.
+decode metadata before every baseline and yield/resume trial. Warm up both the
+uninterrupted and yield/resume paths first, then restore the input state before
+calling `run()`; do not include compilation or model loading in the timed runs.
 
 ```python
 import sys
@@ -61,7 +63,10 @@ print(summary)
 
 The delay is the active run interval before each revocation request. Choose an
 interval that is shorter than the workload's remaining runtime; if the kernel
-finishes first, the trial is not a meaningful yield/resume sample. The harness
+finishes first, the trial is not a meaningful yield/resume sample. The A4
+runtime currently does not expose a host-side “revocation completed” result
+separate from normal completion, so verify that the run actually yielded (for
+example, confirm checkpointed resume behavior) before accepting its metrics. The harness
 writes baseline, yield/resume, paired-overhead, and summary records as JSONL.
 It also records GPU/Python/Torch versions and the checked-out Git revision.
 Keep the complete JSONL file, including failures, as the A5 dataset for Vijay.
