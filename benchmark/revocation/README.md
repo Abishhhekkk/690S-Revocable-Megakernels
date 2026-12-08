@@ -36,6 +36,7 @@ one yield/resume trial with identical arguments and the same trial number.
 Both use a fresh process and append rows to one dataset:
 
 ```bash
+set -euo pipefail
 OUT=/tmp/a5_qwen3_a100.jsonl
 COMMON="--use-mirage --model Qwen/Qwen3-1.7B --ignore-eos --max-new-tokens 32"
 
@@ -45,8 +46,17 @@ python benchmark/revocation/a5_benchmark.py --summarize "$OUT"
 ```
 
 For a quick first check, run those commands with trial 0. Once they succeed,
-repeat the pair with trial numbers 1 through 4 or more. Keep all arguments the
-same between paired runs. If the model is stored locally, replace
+collect repeated pairs (for example, trials 1 through 4) with this loop:
+
+```bash
+for trial in 1 2 3 4; do
+  python demo/qwen3/demo.py $COMMON --a5-baseline --a5-trial "$trial" --a5-output "$OUT"
+  python demo/qwen3/demo.py $COMMON --a5-yield-delays-ms 5 5 5 --a5-trial "$trial" --a5-output "$OUT"
+done
+python benchmark/revocation/a5_benchmark.py --summarize "$OUT"
+```
+
+Keep all arguments the same between paired runs. If the model is stored locally, replace
 `--model Qwen/Qwen3-1.7B` with `--model-path /path/to/Qwen3-1.7B`.
 
 The delay values request revocation after each active interval. If the kernel
