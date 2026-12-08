@@ -150,14 +150,15 @@ class A5Benchmark:
             raise ValueError("yield delays must be non-negative")
         self._prepare_trial()
         start = time.perf_counter_ns()
-        segment_launch_ns = []
+        initial_launch_enqueue_ns = None
+        resume_launch_enqueue_ns = []
         yields = []
         stage = "initial_launch"
         try:
             launch_start = time.perf_counter_ns()
             self.kernel()
             launch_end = time.perf_counter_ns()
-            segment_launch_ns.append(launch_end - launch_start)
+            initial_launch_enqueue_ns = launch_end - launch_start
 
             for yield_index, delay_ms in enumerate(delays):
                 stage = f"yield_{yield_index}"
@@ -186,7 +187,7 @@ class A5Benchmark:
                 resume_start = time.perf_counter_ns()
                 self.kernel()
                 resume_end = time.perf_counter_ns()
-                segment_launch_ns.append(resume_end - resume_start)
+                resume_launch_enqueue_ns.append(resume_end - resume_start)
 
             stage = "final_wait"
             self.kernel.wait()
@@ -197,10 +198,11 @@ class A5Benchmark:
                 status="ok",
                 yield_count=len(yields),
                 yields=yields,
-                initial_and_resume_launch_enqueue_ns=segment_launch_ns,
+                initial_launch_enqueue_ns=initial_launch_enqueue_ns,
+                resume_launch_enqueue_ns=resume_launch_enqueue_ns,
                 total_elapsed_ns=end - start,
                 intentional_delay_ns=total_delay_ns,
-                pause_resume_overhead_estimate_ns=(end - start) - total_delay_ns,
+                active_elapsed_excluding_delays_ns=(end - start) - total_delay_ns,
             )
         except Exception as exc:
             record = self._base_record(trial, "yield_resume")
@@ -210,7 +212,8 @@ class A5Benchmark:
                 error=repr(exc),
                 yield_count=len(yields),
                 yields=yields,
-                initial_and_resume_launch_enqueue_ns=segment_launch_ns,
+                initial_launch_enqueue_ns=initial_launch_enqueue_ns,
+                resume_launch_enqueue_ns=resume_launch_enqueue_ns,
             )
             self._write(record)
             raise
@@ -227,12 +230,31 @@ class A5Benchmark:
             raise ValueError("repeats must be at least one")
         delays = tuple(yield_delays_ms)
         baselines = []
-        resumed = []
+        overheads = []
+        yield_latencies = []
+        resume_launches = []
         for trial in range(repeats):
             base = self.measure_uninterrupted(trial)
             yielded = self.measure_yield_resume(trial, delays)
             baselines.append(base["total_elapsed_ns"])
-            resumed.append(yielded["pause_resume_overhead_estimate_ns"])
+            overhead = yielded["active_elapsed_excluding_delays_ns"] - base["total_elapsed_ns"]
+            overheads.append(overhead)
+            yield_latencies.extend(y["request_to_stopped_ns"] for y in yielded["yields"])
+            resume_launches.extend(yielded["resume_launch_enqueue_ns"])
+            self._write({
+                "schema_version": 1,
+                "run_id": self.run_id,
+                "trial": trial,
+                "scenario": "paired_overhead",
+                "workload": self.workload,
+                "metadata": self.metadata,
+                "environment": self.environment,
+                "status": "ok",
+                "baseline_total_ns": base["total_elapsed_ns"],
+                "yield_resume_total_ns": yielded["total_elapsed_ns"],
+                "intentional_delay_ns": yielded["intentional_delay_ns"],
+                "overhead_vs_uninterrupted_ns": overhead,
+            })
         summary = {
             "schema_version": 1,
             "run_id": self.run_id,
@@ -244,8 +266,10 @@ class A5Benchmark:
             "repeats": repeats,
             "yield_delays_ms": list(delays),
             "baseline_median_ns": int(statistics.median(baselines)),
-            "pause_resume_overhead_median_ns": int(statistics.median(resumed)),
-            "pause_resume_overhead_samples_ns": resumed,
+            "yield_latency_median_ns": int(statistics.median(yield_latencies)) if yield_latencies else None,
+            "resume_launch_enqueue_median_ns": int(statistics.median(resume_launches)) if resume_launches else None,
+            "pause_resume_overhead_vs_uninterrupted_median_ns": int(statistics.median(overheads)),
+            "pause_resume_overhead_vs_uninterrupted_samples_ns": overheads,
         }
         self._write(summary)
         return summary
