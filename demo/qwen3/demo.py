@@ -123,6 +123,13 @@ if __name__ == "__main__":
 
     # -------- Args for CI tests ----------
     parser.add_argument("--max-new-tokens", type=int, default=None, help="Decode cap for CI determinism")
+    parser.add_argument("--a5-baseline", action="store_true", help="Record one uninterrupted A5 baseline run")
+    parser.add_argument("--a5-yield-delays-ms", nargs="+", type=float, default=None,
+                        help="Record an A5 run with a yield after each listed active interval")
+    parser.add_argument("--a5-output", default="/tmp/a5_qwen3.jsonl",
+                        help="JSONL file to append A5 measurements to")
+    parser.add_argument("--a5-trial", type=int, default=0,
+                        help="Trial number used to pair baseline and yield/resume runs")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top_p", type=float, default=1.0)
     parser.add_argument("--do-sample", dest="do_sample", action="store_true", help="Enable sampling (default off)")
@@ -155,6 +162,12 @@ if __name__ == "__main__":
 
     parser.add_argument("--split-kv-cache", action="store_true", help="Use split-kv cache")
     args = parser.parse_args()
+    if args.a5_baseline and args.a5_yield_delays_ms is not None:
+        parser.error("--a5-baseline and --a5-yield-delays-ms are mutually exclusive")
+    if (args.a5_baseline or args.a5_yield_delays_ms is not None) and not args.use_mirage:
+        parser.error("A5 timing requires --use-mirage")
+    if (args.a5_baseline or args.a5_yield_delays_ms is not None) and args.profiling:
+        parser.error("disable --profiling for A5 timing runs")
     if args.do_sample and args.temperature <= 0.0:
         parser.error("--do-sample needs --temperature > 0 "
                      "(temperature 0 is greedy decoding, i.e. no --do-sample)")
@@ -867,6 +880,31 @@ if __name__ == "__main__":
     # Decode up to user cap or buffer size
     output_len = args.max_new_tokens if args.max_new_tokens is not None else (tokens.size(1) - prompt_lengths[0].item())
     output_len = max(0, min(output_len, tokens.size(1) - prompt_lengths[0].item()))
+    a5_benchmark = None
+    if args.a5_baseline or args.a5_yield_delays_ms is not None:
+        import sys
+        benchmark_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "benchmark", "revocation")
+        )
+        sys.path.insert(0, benchmark_dir)
+        from a5_benchmark import A5Benchmark
+
+        a5_benchmark = A5Benchmark(
+            mpk,
+            workload=args.model_path or args.model,
+            output_path=args.a5_output,
+            metadata={
+                "model": args.model_path or args.model,
+                "rank": rank,
+                "world_size": world_size,
+                "prompt_tokens": int(prompt_lengths[0].item()),
+                "max_new_tokens": output_len,
+                "num_workers": num_workers,
+                "num_local_schedulers": num_schedulers,
+                "num_remote_schedulers": 0,
+                "yield_delays_ms": args.a5_yield_delays_ms,
+            },
+        )
     if not args.use_mirage:
         prompt_len = prompt_lengths[0].item()
         decode_limit = prompt_len + output_len
@@ -945,11 +983,22 @@ if __name__ == "__main__":
             print(f"Saved tokens to {save_path}")
 
     else:
-        starter.record()
-        mpk()
-        ender.record()
-        torch.cuda.synchronize()
-        run_time = starter.elapsed_time(ender)
+        if args.a5_baseline:
+            a5_record = a5_benchmark.measure_uninterrupted(args.a5_trial)
+            run_time = a5_record["total_elapsed_ns"] / 1.0e6
+            print("A5 baseline:", json.dumps(a5_record, sort_keys=True))
+        elif args.a5_yield_delays_ms is not None:
+            a5_record = a5_benchmark.measure_yield_resume(
+                args.a5_trial, args.a5_yield_delays_ms
+            )
+            run_time = a5_record["total_elapsed_ns"] / 1.0e6
+            print("A5 yield/resume:", json.dumps(a5_record, sort_keys=True))
+        else:
+            starter.record()
+            mpk()
+            ender.record()
+            torch.cuda.synchronize()
+            run_time = starter.elapsed_time(ender)
 
         print("tokens.shape = ", tokens.shape)
         for r in range(total_num_requests):
