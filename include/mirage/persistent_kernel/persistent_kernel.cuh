@@ -958,6 +958,14 @@ __device__ __forceinline__ void persistent_checker(RuntimeConfig config) {
   // assert(blockDim.x >= 128);
 }
 
+__device__ __forceinline__ int get_revocation_state(
+    RuntimeConfig const &config) {
+  if (config.revocation_control == nullptr) {
+    return static_cast<int>(RevocationState::RUNNING);
+  }
+  return atomicAdd(&config.revocation_control->state, 0);
+}
+
 __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
   // Make sure overall smem usage here do not exceed 3KB
   // last_task_pos: 2 * 8 = 16 B
@@ -976,6 +984,9 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
   __shared__ int worker_queue_ids[2];
   __shared__ size_t next_task_pos[2];
   __shared__ size_t last_task_pos[2];
+  __shared__ int active_queue_idx;
+  __shared__ int should_exit_worker;
+  __shared__ unsigned long long batch_start_pos;
 
 #ifdef MPK_ENABLE_PROFILING
   PROFILER_CLOSURE_PARAMS_DECL;
@@ -997,11 +1008,37 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
   }
 
   if (threadIdx.x == 0) {
-    for (int i = 0; i < 2; i++) {
-      next_task_pos[i] = 0;
-    }
-    for (int i = 0; i < 2; i++) {
-      last_task_pos[i] = 0;
+    active_queue_idx = 0;
+    should_exit_worker = 0;
+    batch_start_pos = 0;
+
+    if (config.resume_mode && config.worker_checkpoints != nullptr) {
+      WorkerCheckpoint *checkpoint =
+          &config.worker_checkpoints[worker_id];
+      for (int i = 0; i < num_worker_queues; i++) {
+        next_task_pos[i] = checkpoint->consumed_task_pos[i];
+        last_task_pos[i] = ld_acquire_gpu_u64(
+            &config.worker_queue_last_ready_task_id[worker_queue_ids[i]]);
+      }
+      for (int i = num_worker_queues; i < 2; i++) {
+        next_task_pos[i] = 0;
+        last_task_pos[i] = 0;
+      }
+      active_queue_idx = checkpoint->active_queue_idx;
+    } else {
+      for (int i = 0; i < 2; i++) {
+        next_task_pos[i] = 0;
+        last_task_pos[i] = 0;
+      }
+      if (config.worker_checkpoints != nullptr) {
+        WorkerCheckpoint *checkpoint =
+            &config.worker_checkpoints[worker_id];
+        checkpoint->consumed_task_pos[0] = 0;
+        checkpoint->consumed_task_pos[1] = 0;
+        checkpoint->active_queue_idx = 0;
+        __threadfence();
+        checkpoint->acknowledged = 1;
+      }
     }
     // num_loaded_tasks = 0;
   }
@@ -1013,32 +1050,62 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
   while (true) {
     // fetch next task from a task queue if task_descs is empty
     if (queue_pos == queue_len) {
-      int queue_idx = 0;
       if (threadIdx.x == 0) {
-        while (next_task_pos[queue_idx] == last_task_pos[queue_idx]) {
-          last_task_pos[queue_idx] =
-              ld_acquire_gpu_u64(&config.worker_queue_last_ready_task_id
-                                      [worker_queue_ids[queue_idx]]);
-          if (next_task_pos[queue_idx] < last_task_pos[queue_idx]) {
-            break;
-          } else {
-            queue_idx =
-                (queue_idx == num_worker_queues - 1) ? 0 : queue_idx + 1;
+        if (config.worker_states != nullptr) {
+          atomicExch(&config.worker_states[worker_id],
+                     static_cast<int>(ParticipantState::IDLE));
+        }
+        while (true) {
+          bool found_task = false;
+          for (int i = 0; i < num_worker_queues; i++) {
+            last_task_pos[i] =
+                ld_acquire_gpu_u64(
+                    &config.worker_queue_last_ready_task_id[worker_queue_ids[i]]);
+            if (next_task_pos[i] < last_task_pos[i]) {
+              active_queue_idx = i;
+              found_task = true;
+              break;
+            }
           }
-          // nanosleep to avoid overwhelming I/O
+
+          if (found_task) {
+            if (config.worker_states != nullptr) {
+              atomicExch(&config.worker_states[worker_id],
+                         static_cast<int>(ParticipantState::ACTIVE));
+            }
+            break;
+          }
+
+          if (get_revocation_state(config) ==
+              static_cast<int>(RevocationState::SCHEDULERS_STOPPED)) {
+            should_exit_worker = 1;
+            break;
+          }
+
           __nanosleep(10);
         }
-        assert(next_task_pos[queue_idx] + config.per_worker_queue_len >
-               last_task_pos[queue_idx]);
+        if (!should_exit_worker) {
+          assert(next_task_pos[active_queue_idx] +
+                   config.per_worker_queue_len >
+               last_task_pos[active_queue_idx]);
+          batch_start_pos = next_task_pos[active_queue_idx];
+        }
       }
       __syncthreads();
+      if (should_exit_worker) {
+        if (threadIdx.x == 0 && config.worker_states != nullptr) {
+          atomicExch(&config.worker_states[worker_id],
+                     static_cast<int>(ParticipantState::STOPPED));
+        }
+        return;
+      }
       int num_loaded_tasks =
-          min((int)(last_task_pos[queue_idx] - next_task_pos[queue_idx]),
+          min((int)(last_task_pos[active_queue_idx] - next_task_pos[active_queue_idx]),
               TASK_DESCS_BUFFER_LENGTH);
       // Load task ids
       if (threadIdx.x < num_loaded_tasks) {
         task_ids[threadIdx.x] = ld_relaxed_gpu_u64(
-            &worker_queues[queue_idx][(next_task_pos[queue_idx] + threadIdx.x) %
+            &worker_queues[active_queue_idx][(next_task_pos[active_queue_idx] + threadIdx.x) %
                                       config.per_worker_queue_len]);
       }
       __syncthreads();
@@ -1046,12 +1113,12 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
 #ifdef MPK_ENABLE_VERBOSE
         for (int i = 0; i < num_loaded_tasks; i++) {
           printf(
-              "[%d][FTCH] worker_id(%d) queue_idx(%d) next_task_pos(%llu, "
+              "[%d][FTCH] worker_id(%d) active_queue_idx(%d) next_task_pos(%llu, "
               "%llu) last_task_pos(%llu, %llu) "
               "task_id(%llu) task_type(%d) event_id(%llx) \n",
               config.my_gpu_id,
               worker_id,
-              queue_idx,
+              active_queue_idx,
               next_task_pos[0],
               next_task_pos[1],
               last_task_pos[0],
@@ -1062,7 +1129,7 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
                   .trigger_event);
         }
 #endif
-        next_task_pos[queue_idx] += num_loaded_tasks;
+        next_task_pos[active_queue_idx] += num_loaded_tasks;
       }
       // Load task descs
       static_assert(sizeof(TaskDesc) % 16 == 0);
@@ -1252,6 +1319,18 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
       }
     }
     queue_pos += 1;
+    __syncthreads();
+
+    if (threadIdx.x == 0 && config.worker_checkpoints != nullptr) {
+      WorkerCheckpoint *checkpoint =
+          &config.worker_checkpoints[worker_id];
+      checkpoint->consumed_task_pos[active_queue_idx] =
+          batch_start_pos + static_cast<unsigned long long>(queue_pos);
+      checkpoint->active_queue_idx = active_queue_idx;
+      __threadfence();
+      checkpoint->acknowledged = 1;
+    }
+    __syncthreads();
   }
 }
 
@@ -1320,23 +1399,97 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
            my_last_worker);
 #endif
     size_t cur_event_pos[2], last_event_pos[2];
-    for (int i = 0; i < 2; i++) {
-      cur_event_pos[i] = 0;
-      last_event_pos[i] = 0;
-    }
-
     size_t worker_queue_next_free_task_pos[MAX_WORKER_PER_SCHEDULER];
-    for (int i = 0; i < MAX_WORKER_PER_SCHEDULER; i++) {
-      worker_queue_next_free_task_pos[i] = 0;
-    }
-
-    // if (sched_id == 0) {
-    //   worker_queue_next_free_task_pos[0] = 1;
-    // }
     int next_worker = my_first_worker;
     int queue_idx = 0;
+
+    SchedulerCheckpoint *checkpoint =
+        config.scheduler_checkpoints + sched_id;
+
+    if (config.resume_mode && checkpoint != nullptr) {
+      iteration_num = checkpoint->iteration_num;
+      next_worker = checkpoint->next_worker;
+      queue_idx = checkpoint->queue_idx;
+
+      for (int i = 0; i < num_sched_queues; i++) {
+        cur_event_pos[i] = checkpoint->cur_event_pos[i];
+        last_event_pos[i] = ld_acquire_gpu_u64(
+            &config.sched_queue_last_ready_event_id[sched_queue_ids[i]]);
+      }
+      for (int i = num_sched_queues; i < 2; i++) {
+        cur_event_pos[i] = 0;
+        last_event_pos[i] = 0;
+      }
+      for (int i = 0; i < MAX_WORKER_PER_SCHEDULER; i++) {
+        worker_queue_next_free_task_pos[i] =
+            config.scheduler_worker_queue_cursors[
+                sched_id * MAX_WORKER_PER_SCHEDULER + i];
+      }
+    } else {
+      for (int i = 0; i < 2; i++) {
+        cur_event_pos[i] = 0;
+        last_event_pos[i] = 0;
+      }
+      for (int i = 0; i < MAX_WORKER_PER_SCHEDULER; i++) {
+        worker_queue_next_free_task_pos[i] = 0;
+      }
+    }
+
+    // Publish a valid checkpoint before the scheduler can be revoked.
+    for (int i = 0; i < 2; i++) {
+      checkpoint->cur_event_pos[i] = cur_event_pos[i];
+    }
+    checkpoint->iteration_num = iteration_num;
+    checkpoint->next_worker = next_worker;
+    checkpoint->queue_idx = queue_idx;
+    for (int i = 0; i < MAX_WORKER_PER_SCHEDULER; i++) {
+      config.scheduler_worker_queue_cursors[
+          sched_id * MAX_WORKER_PER_SCHEDULER + i] =
+          worker_queue_next_free_task_pos[i];
+    }
+    __threadfence();
+    checkpoint->acknowledged = 1;
+
     while (true) {
+      if (get_revocation_state(config) >=
+          static_cast<int>(RevocationState::REVOKE_REQUESTED)) {
+        for (int i = 0; i < 2; i++) {
+          checkpoint->cur_event_pos[i] = cur_event_pos[i];
+        }
+        checkpoint->iteration_num = iteration_num;
+        checkpoint->next_worker = next_worker;
+        checkpoint->queue_idx = queue_idx;
+        for (int i = 0; i < MAX_WORKER_PER_SCHEDULER; i++) {
+          config.scheduler_worker_queue_cursors[
+              sched_id * MAX_WORKER_PER_SCHEDULER + i] =
+              worker_queue_next_free_task_pos[i];
+        }
+        __threadfence();
+        checkpoint->acknowledged = 1;
+
+        if (config.scheduler_states != nullptr) {
+          atomicExch(&config.scheduler_states[sched_id],
+                     static_cast<int>(ParticipantState::STOPPED));
+        }
+
+        int stopped =
+            atomicAdd(&config.revocation_control->schedulers_stopped, 1);
+        int expected_schedulers = config.split_worker_scheduler
+                                      ? config.num_local_schedulers
+                                      : num_schedulers;
+        if (stopped + 1 == expected_schedulers) {
+          atomicExch(
+              &config.revocation_control->state,
+              static_cast<int>(RevocationState::SCHEDULERS_STOPPED));
+        }
+        return;
+      }
+
       while (cur_event_pos[queue_idx] == last_event_pos[queue_idx]) {
+        if (config.scheduler_states != nullptr) {
+          atomicExch(&config.scheduler_states[sched_id],
+                     static_cast<int>(ParticipantState::IDLE));
+        }
         //__threadfence();
         // last_event_id = config.sched_queue_last_ready_event_id[sched_id];
         // last_event_id =
@@ -1345,7 +1498,16 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
             &config
                  .sched_queue_last_ready_event_id[sched_queue_ids[queue_idx]]);
 
+        if (get_revocation_state(config) >=
+            static_cast<int>(RevocationState::REVOKE_REQUESTED)) {
+          break;
+        }
+
         if (cur_event_pos[queue_idx] < last_event_pos[queue_idx]) {
+          if (config.scheduler_states != nullptr) {
+            atomicExch(&config.scheduler_states[sched_id],
+                       static_cast<int>(ParticipantState::ACTIVE));
+          }
           break;
         } else {
           queue_idx = (queue_idx == num_sched_queues - 1) ? 0 : queue_idx + 1;
@@ -1353,6 +1515,11 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
         // nanosleep to avoid overwhelming I/O
         __nanosleep(10);
       }
+      if (get_revocation_state(config) >=
+          static_cast<int>(RevocationState::REVOKE_REQUESTED)) {
+        continue;
+      }
+
       // Make sure the schedule queue is not overflow
       assert(cur_event_pos[queue_idx] + config.per_sched_queue_len >
              last_event_pos[queue_idx]);
@@ -1409,6 +1576,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
               compute_task_id(iteration_num + 1, 1 /*begin_task_graph*/));
           // Use st.relaxed to make sure writes to worker_queues is visible to
           // worker CTAs before we increase its last_ready_task_id
+              if (config.worker_states != nullptr) {
+                atomicExch(&config.worker_states[next_worker],
+                           static_cast<int>(ParticipantState::ACTIVE));
+              }
           atom_add_release_gpu_u64(
               &config.worker_queue_last_ready_task_id[next_worker], 1);
 #ifdef MPK_ENABLE_VERBOSE
@@ -1448,6 +1619,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
                   compute_task_id(iteration_num, position_index));
               // Use st.relaxed to make sure writes to worker_queues is visible
               // to worker CTAs before we increase its last_ready_task_id
+                  if (config.worker_states != nullptr) {
+                    atomicExch(&config.worker_states[next_worker],
+                               static_cast<int>(ParticipantState::ACTIVE));
+                  }
               atom_add_release_gpu_u64(
                   &config.worker_queue_last_ready_task_id[next_worker], 1);
 
@@ -1502,6 +1677,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
               compute_task_id(iteration_num, i));
           // Use st.relaxed to make sure writes to worker_queues is visible to
           // worker CTAs before we increase its last_ready_task_id
+              if (config.worker_states != nullptr) {
+                atomicExch(&config.worker_states[next_worker],
+                           static_cast<int>(ParticipantState::ACTIVE));
+              }
           atom_add_release_gpu_u64(
               &config.worker_queue_last_ready_task_id[next_worker], 1);
 
@@ -1522,6 +1701,21 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
         }
       }
       cur_event_pos[queue_idx] += 1;
+
+      for (int i = 0; i < MAX_WORKER_PER_SCHEDULER; i++) {
+        config.scheduler_worker_queue_cursors[
+            sched_id * MAX_WORKER_PER_SCHEDULER + i] =
+            worker_queue_next_free_task_pos[i];
+      }
+      for (int i = 0; i < 2; i++) {
+        checkpoint->cur_event_pos[i] = cur_event_pos[i];
+      }
+      checkpoint->iteration_num = iteration_num;
+      checkpoint->next_worker = next_worker;
+      checkpoint->queue_idx = queue_idx;
+      __threadfence();
+      checkpoint->acknowledged = 1;
+
     }
   }
 }
@@ -1817,8 +2011,74 @@ extern "C" void
   // Initialize worker queue last task id
   // Each worker now maintains a local and a remote worker queue
   // Allocate persistent revocation control state.
+  global_runtime_config.resume_mode = 0;
   global_runtime_config.revocation_control =
       gpu_malloc<RevocationControl>(sizeof(RevocationControl));
+  global_runtime_config.scheduler_checkpoints =
+      gpu_malloc<SchedulerCheckpoint>(
+          sizeof(SchedulerCheckpoint) * num_schedulers);
+  global_runtime_config.worker_checkpoints =
+      gpu_malloc<WorkerCheckpoint>(
+          sizeof(WorkerCheckpoint) * num_workers);
+  global_runtime_config.worker_states =
+      gpu_malloc<int>(sizeof(int) * num_workers);
+  global_runtime_config.scheduler_states =
+      gpu_malloc<int>(sizeof(int) * num_schedulers);
+  global_runtime_config.scheduler_worker_queue_cursors =
+      gpu_malloc<unsigned long long>(
+          sizeof(unsigned long long) * num_schedulers *
+          MAX_WORKER_PER_SCHEDULER);
+
+  cudaError_t scheduler_cursor_init_err =
+      cudaMemset(global_runtime_config.scheduler_worker_queue_cursors,
+                 0,
+                 sizeof(unsigned long long) * num_schedulers *
+                     MAX_WORKER_PER_SCHEDULER);
+  if (scheduler_cursor_init_err != cudaSuccess) {
+    throw std::runtime_error(
+        std::string("Failed to initialize scheduler cursors: ") +
+        cudaGetErrorString(scheduler_cursor_init_err));
+  }
+
+  cudaError_t worker_checkpoint_init_err =
+      cudaMemset(global_runtime_config.worker_checkpoints,
+                 0,
+                 sizeof(WorkerCheckpoint) * num_workers);
+  if (worker_checkpoint_init_err != cudaSuccess) {
+    throw std::runtime_error(
+        std::string("Failed to initialize worker checkpoints: ") +
+        cudaGetErrorString(worker_checkpoint_init_err));
+  }
+
+  cudaError_t worker_states_init_err =
+      cudaMemset(global_runtime_config.worker_states,
+                 static_cast<int>(ParticipantState::ACTIVE),
+                 sizeof(int) * num_workers);
+  if (worker_states_init_err != cudaSuccess) {
+    throw std::runtime_error(
+        std::string("Failed to initialize worker states: ") +
+        cudaGetErrorString(worker_states_init_err));
+  }
+
+  cudaError_t scheduler_states_init_err =
+      cudaMemset(global_runtime_config.scheduler_states,
+                 static_cast<int>(ParticipantState::ACTIVE),
+                 sizeof(int) * num_schedulers);
+  if (scheduler_states_init_err != cudaSuccess) {
+    throw std::runtime_error(
+        std::string("Failed to initialize scheduler states: ") +
+        cudaGetErrorString(scheduler_states_init_err));
+  }
+  cudaError_t checkpoint_init_err =
+      cudaMemset(global_runtime_config.scheduler_checkpoints,
+                 0,
+                 sizeof(SchedulerCheckpoint) * num_schedulers);
+  if (checkpoint_init_err != cudaSuccess) {
+    throw std::runtime_error(
+        std::string("Failed to initialize scheduler checkpoints: ") +
+        cudaGetErrorString(checkpoint_init_err));
+  }
+
   cudaError_t revocation_init_err =
       cudaMemset(global_runtime_config.revocation_control,
                  0,
@@ -1974,21 +2234,31 @@ extern "C" void launch_persistent_kernel(cudaStream_t default_stream) {
   // cudaGetDevice(&device);
   // int sm_count;
   // cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
-  //  Prepare next persistent kernel by resetting queue pointers
-  {
+  // Preserve queues and checkpoints after a revocation.
+  if (global_runtime_config.resume_mode) {
+    RevocationControl control = {};
+    control.state = static_cast<int>(RevocationState::RUNNING);
+    cudaError_t reset_err =
+        cudaMemcpy(global_runtime_config.revocation_control,
+                   &control, sizeof(RevocationControl),
+                   cudaMemcpyHostToDevice);
+    if (reset_err != cudaSuccess) {
+      printf("Failed to reset revocation control: %s\n",
+             cudaGetErrorString(reset_err));
+      return;
+    }
+  } else {
     int end_of_task_graph_event_pos = global_runtime_config.num_events - 1;
     prepare_kernel<<<dim3(global_runtime_config.num_workers, 1, 1),
-                     dim3(128, 1, 1),
-                     0 /*smem*/,
-                     default_stream>>>(global_runtime_config,
-                                       end_of_task_graph_event_pos);
-    // cudaStreamSynchronize(NULL);
-    cudaEventRecord(global_runtime_config.prepare_done_event, default_stream);
-    // cudaDeviceSynchronize();
-#ifdef USE_NVSHMEM
-    nvshmem_barrier_all();
-#endif
+                     dim3(128, 1, 1), 0, default_stream>>>(
+        global_runtime_config, end_of_task_graph_event_pos);
   }
+
+  // Both streams must wait on a freshly recorded event on every launch.
+  cudaEventRecord(global_runtime_config.prepare_done_event, default_stream);
+#ifdef USE_NVSHMEM
+  nvshmem_barrier_all();
+#endif
   int num_schedulers = global_runtime_config.num_local_schedulers +
                        global_runtime_config.num_remote_schedulers;
   if (global_runtime_config.split_worker_scheduler) {
@@ -2059,6 +2329,18 @@ extern "C" void launch_persistent_kernel(cudaStream_t default_stream) {
   }
 }
 
+extern "C" cudaError_t request_persistent_kernel_revocation() {
+  if (global_runtime_config.revocation_control == nullptr) {
+    return cudaErrorInvalidResourceHandle;
+  }
+
+  int requested = static_cast<int>(RevocationState::REVOKE_REQUESTED);
+  return cudaMemcpy(global_runtime_config.revocation_control,
+                    &requested,
+                    sizeof(int),
+                    cudaMemcpyHostToDevice);
+}
+
 extern "C" cudaError_t wait_persistent_kernel() {
   if (!global_runtime_config.split_worker_scheduler) {
     return cudaSuccess;
@@ -2067,10 +2349,32 @@ extern "C" cudaError_t wait_persistent_kernel() {
       cudaStreamSynchronize(global_runtime_config.worker_stream);
   cudaError_t scheduler_err =
       cudaStreamSynchronize(global_runtime_config.scheduler_stream);
-  return worker_err != cudaSuccess ? worker_err : scheduler_err;
+  if (worker_err != cudaSuccess) return worker_err;
+  if (scheduler_err != cudaSuccess) return scheduler_err;
+
+  int final_state = static_cast<int>(RevocationState::RUNNING);
+  cudaError_t state_err =
+      cudaMemcpy(&final_state, global_runtime_config.revocation_control,
+                 sizeof(int), cudaMemcpyDeviceToHost);
+  if (state_err != cudaSuccess) return state_err;
+
+  global_runtime_config.resume_mode =
+      (final_state == static_cast<int>(RevocationState::SCHEDULERS_STOPPED));
+  return cudaSuccess;
 }
 
 extern "C" void finalize_persistent_kernel() {
+  gpu_free(global_runtime_config.scheduler_checkpoints);
+  global_runtime_config.scheduler_checkpoints = nullptr;
+  gpu_free(global_runtime_config.scheduler_worker_queue_cursors);
+  global_runtime_config.scheduler_worker_queue_cursors = nullptr;
+  gpu_free(global_runtime_config.worker_checkpoints);
+  global_runtime_config.worker_checkpoints = nullptr;
+  gpu_free(global_runtime_config.worker_states);
+  global_runtime_config.worker_states = nullptr;
+  gpu_free(global_runtime_config.scheduler_states);
+  global_runtime_config.scheduler_states = nullptr;
+
   gpu_free(global_runtime_config.revocation_control);
   global_runtime_config.revocation_control = nullptr;
   gpu_free(global_runtime_config.worker_queue_last_ready_task_id);

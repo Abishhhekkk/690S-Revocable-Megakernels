@@ -143,6 +143,17 @@ static PyObject *launch_func(PyObject *self, PyObject *args) {
   Py_RETURN_NONE;
 }
 
+static PyObject *request_revocation_func(PyObject *self, PyObject *args) {
+  cudaError_t err = request_persistent_kernel_revocation();
+  if (err != cudaSuccess) {
+    PyErr_Format(PyExc_RuntimeError,
+                 "revocation request failed: %s",
+                 cudaGetErrorString(err));
+    return NULL;
+  }
+  Py_RETURN_NONE;
+}
+
 static PyObject *wait_func(PyObject *self, PyObject *args) {
   cudaError_t err;
   Py_BEGIN_ALLOW_THREADS
@@ -196,6 +207,7 @@ static PyMethodDef ModuleMethods[] = {
   {"init_func", init_func, METH_VARARGS, "initialize persistent kernel"},
   {"init_request_func", init_request_func, METH_VARARGS, "initialize request resources"},
   {"launch_func", launch_func, METH_VARARGS, "launch persistent kernel"},
+  {"request_revocation_func", request_revocation_func, METH_NOARGS, "request persistent kernel revocation"},
   {"wait_func", wait_func, METH_NOARGS, "wait for persistent kernel"},
   {"finalize_func", finalize_func, METH_VARARGS, "finalize persistent kernel"},
   {"load_i32_acquire", load_i32_acquire, METH_VARARGS, "acquire-load int32"},
@@ -3375,6 +3387,7 @@ class PersistentKernel:
         self.init_func = getattr(mod, "init_func")
         self.launch_func = getattr(mod, "launch_func")
         self.wait_func = getattr(mod, "wait_func")
+        self.request_revocation_func = getattr(mod, "request_revocation_func")
         self.finalize_func = getattr(mod, "finalize_func")
         self.load_i32_acquire = getattr(mod, "load_i32_acquire")
         self.store_i32_release = getattr(mod, "store_i32_release")
@@ -3509,6 +3522,7 @@ class PersistentKernel:
         self.launch_func = getattr(mod, "launch_func")
         self.init_request_func = getattr(mod, "init_request_func")
         self.wait_func = getattr(mod, "wait_func")
+        self.request_revocation_func = getattr(mod, "request_revocation_func")
         self.finalize_func = getattr(mod, "finalize_func")
         self.load_i32_acquire = getattr(mod, "load_i32_acquire")
         self.store_i32_release = getattr(mod, "store_i32_release")
@@ -3610,6 +3624,10 @@ class PersistentKernel:
     def __del__(self):
         if not self.__finalized__:
             self.finalize()
+
+    def request_revocation(self) -> None:
+        """Request revocation of the persistent GPU kernel."""
+        self.request_revocation_func()
 
     def wait(self) -> None:
         """Block until both persistent GPU streams have exited."""

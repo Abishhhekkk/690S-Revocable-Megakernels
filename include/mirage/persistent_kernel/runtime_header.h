@@ -416,14 +416,43 @@ enum class RevocationState : int {
   REVOKED = 3
 };
 
+enum class ParticipantState : int {
+  ACTIVE = 0,
+  IDLE = 1,
+  DRAINED = 2,
+  STOPPED = 3
+};
+
 struct RevocationControl {
   int state;
   int schedulers_stopped;
   int workers_stopped;
+  int resume_requested;
+  int drain_lock;
+};
+
+struct SchedulerCheckpoint {
+  unsigned long long cur_event_pos[2];
+  unsigned long long iteration_num;
+  int next_worker;
+  int queue_idx;
+  int acknowledged;
+};
+
+struct WorkerCheckpoint {
+  unsigned long long consumed_task_pos[2];
+  int active_queue_idx;
+  int acknowledged;
 };
 
 struct RuntimeConfig {
   RevocationControl *revocation_control;
+  SchedulerCheckpoint *scheduler_checkpoints;
+  WorkerCheckpoint *worker_checkpoints;
+  int *worker_states;
+  int *scheduler_states;
+  unsigned long long *scheduler_worker_queue_cursors;
+  int resume_mode;
 
   int num_workers, num_local_schedulers, num_remote_schedulers, num_graphs;
   int num_gpus, my_gpu_id;
