@@ -284,5 +284,83 @@ class A5Benchmark:
             "pause_resume_overhead_vs_uninterrupted_median_ns": int(statistics.median(overheads)),
             "pause_resume_overhead_vs_uninterrupted_samples_ns": overheads,
         }
+
         self._write(summary)
         return summary
+
+
+def summarize_jsonl(path: str | Path) -> dict:
+    """Summarize separate baseline and yield/resume demo runs from one JSONL."""
+    records = []
+    with Path(path).open("r", encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"invalid JSON on line {line_number}: {exc}") from exc
+            if record.get("scenario") in ("uninterrupted", "yield_resume"):
+                records.append(record)
+
+    def key(record):
+        return (record.get("trial"), json.dumps(record.get("metadata", {}), sort_keys=True))
+
+    baselines = {}
+    yielded_runs = {}
+    failures = 0
+    for record in records:
+        if record.get("status") != "ok":
+            failures += 1
+            continue
+        dest = baselines if record["scenario"] == "uninterrupted" else yielded_runs
+        dest.setdefault(key(record), []).append(record)
+
+    baseline_values = [r["total_elapsed_ns"] for rs in baselines.values() for r in rs]
+    yield_values = [r["active_elapsed_excluding_delays_ns"] for rs in yielded_runs.values() for r in rs]
+    yield_latencies = [
+        y["request_to_stopped_ns"]
+        for rs in yielded_runs.values()
+        for r in rs
+        for y in r.get("yields", [])
+        if y.get("revocation_observed")
+    ]
+    resume_launches = [
+        duration
+        for rs in yielded_runs.values()
+        for r in rs
+        for duration in r.get("resume_launch_enqueue_ns", [])
+    ]
+    paired_overheads = []
+    for pair_key, base_records in baselines.items():
+        resume_records = yielded_runs.get(pair_key, [])
+        if len(base_records) == 1 and len(resume_records) == 1:
+            paired_overheads.append(
+                resume_records[0]["active_elapsed_excluding_delays_ns"]
+                - base_records[0]["total_elapsed_ns"]
+            )
+
+    result = {
+        "status": "ok" if baseline_values and yield_values else "incomplete",
+        "baseline_runs": len(baseline_values),
+        "yield_resume_runs": len(yield_values),
+        "failed_runs": failures,
+        "paired_trials": len(paired_overheads),
+        "baseline_median_ns": int(statistics.median(baseline_values)) if baseline_values else None,
+        "yield_latency_median_ns": int(statistics.median(yield_latencies)) if yield_latencies else None,
+        "resume_launch_enqueue_median_ns": int(statistics.median(resume_launches)) if resume_launches else None,
+        "pause_resume_overhead_vs_uninterrupted_median_ns": (
+            int(statistics.median(paired_overheads)) if paired_overheads else None
+        ),
+        "pause_resume_overhead_vs_uninterrupted_samples_ns": paired_overheads,
+    }
+    return result
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Summarize A5 Qwen3 JSONL measurements")
+    parser.add_argument("--summarize", required=True, help="Path to the A5 JSONL dataset")
+    args = parser.parse_args()
+    print(json.dumps(summarize_jsonl(args.summarize), indent=2, sort_keys=True))
