@@ -121,8 +121,10 @@ class A5Benchmark:
         try:
             self.kernel()
             launch_end = time.perf_counter_ns()
-            self.kernel.wait()
+            was_revoked = self.kernel.wait()
             end = time.perf_counter_ns()
+            if was_revoked:
+                raise RuntimeError("uninterrupted baseline was revoked")
             record = self._base_record(trial, "uninterrupted")
             record.update(
                 status="ok",
@@ -169,7 +171,7 @@ class A5Benchmark:
                 request_start = time.perf_counter_ns()
                 self.kernel.request_revocation()
                 request_end = time.perf_counter_ns()
-                self.kernel.wait()
+                was_revoked = self.kernel.wait()
                 drained = time.perf_counter_ns()
 
                 yields.append(
@@ -180,8 +182,13 @@ class A5Benchmark:
                         "request_api_ns": request_end - request_start,
                         "drain_after_request_ns": drained - request_end,
                         "request_to_stopped_ns": drained - request_start,
+                        "revocation_observed": bool(was_revoked),
                     }
                 )
+                if not was_revoked:
+                    raise RuntimeError(
+                        "kernel completed before revocation stopped it; discard this yield trial"
+                    )
 
                 stage = f"resume_{yield_index}"
                 resume_start = time.perf_counter_ns()
@@ -190,8 +197,10 @@ class A5Benchmark:
                 resume_launch_enqueue_ns.append(resume_end - resume_start)
 
             stage = "final_wait"
-            self.kernel.wait()
+            was_revoked = self.kernel.wait()
             end = time.perf_counter_ns()
+            if was_revoked:
+                raise RuntimeError("resumed workload did not complete normally")
             record = self._base_record(trial, "yield_resume")
             total_delay_ns = sum(y["actual_delay_ns"] for y in yields)
             record.update(
