@@ -445,6 +445,16 @@ struct WorkerCheckpoint {
   int acknowledged;
 };
 
+struct TaskExecutionLogEntry {
+  unsigned long long launch_id;
+  unsigned long long task_id;
+};
+
+struct TaskExecutionLogControl {
+  unsigned long long count;
+  int overflow;
+};
+
 struct RuntimeConfig {
   RevocationControl *revocation_control;
   SchedulerCheckpoint *scheduler_checkpoints;
@@ -453,6 +463,10 @@ struct RuntimeConfig {
   int *scheduler_states;
   unsigned long long *scheduler_worker_queue_cursors;
   int resume_mode;
+  TaskExecutionLogEntry *task_execution_log;
+  TaskExecutionLogControl *task_execution_log_control;
+  unsigned long long task_execution_log_capacity;
+  unsigned long long launch_id;
 
   int num_workers, num_local_schedulers, num_remote_schedulers, num_graphs;
   int num_gpus, my_gpu_id;

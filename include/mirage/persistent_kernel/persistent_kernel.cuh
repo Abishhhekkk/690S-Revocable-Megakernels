@@ -39,6 +39,7 @@
 #include <nvshmemx.h>
 #endif
 #endif
+#include <algorithm>
 #include <map>
 #include <thread>
 #include <unistd.h>
@@ -1318,6 +1319,18 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
 #endif
       }
     }
+    if (threadIdx.x == 0 && config.task_execution_log != nullptr &&
+        config.task_execution_log_control != nullptr) {
+      unsigned long long log_pos =
+          atomicAdd(&config.task_execution_log_control->count, 1ULL);
+      if (log_pos < config.task_execution_log_capacity) {
+        config.task_execution_log[log_pos].launch_id = config.launch_id;
+        config.task_execution_log[log_pos].task_id =
+            static_cast<unsigned long long>(task_ids[queue_pos]);
+      } else {
+        atomicExch(&config.task_execution_log_control->overflow, 1);
+      }
+    }
     queue_pos += 1;
     __syncthreads();
 
@@ -1770,6 +1783,7 @@ static void
                             std::map<std::string, void *> const &model_tensors);
 
 static RuntimeConfig global_runtime_config;
+static bool persistent_kernel_waited = true;
 
 // Global model tensors map for runtime tensor lookup
 static std::map<std::string, void *> global_model_tensors;
@@ -2012,6 +2026,11 @@ extern "C" void
   // Each worker now maintains a local and a remote worker queue
   // Allocate persistent revocation control state.
   global_runtime_config.resume_mode = 0;
+  persistent_kernel_waited = true;
+  global_runtime_config.task_execution_log = nullptr;
+  global_runtime_config.task_execution_log_control = nullptr;
+  global_runtime_config.task_execution_log_capacity = 0;
+  global_runtime_config.launch_id = 0;
   global_runtime_config.revocation_control =
       gpu_malloc<RevocationControl>(sizeof(RevocationControl));
   global_runtime_config.scheduler_checkpoints =
@@ -2230,6 +2249,8 @@ extern "C" void
 // Entry point for C/C++
 // TODO: change launch config
 extern "C" void launch_persistent_kernel(cudaStream_t default_stream) {
+  ++global_runtime_config.launch_id;
+  persistent_kernel_waited = false;
   // int device;
   // cudaGetDevice(&device);
   // int sm_count;
@@ -2343,6 +2364,7 @@ extern "C" cudaError_t request_persistent_kernel_revocation() {
 
 extern "C" cudaError_t wait_persistent_kernel() {
   if (!global_runtime_config.split_worker_scheduler) {
+    persistent_kernel_waited = true;
     return cudaSuccess;
   }
   cudaError_t worker_err =
@@ -2360,10 +2382,89 @@ extern "C" cudaError_t wait_persistent_kernel() {
 
   global_runtime_config.resume_mode =
       (final_state == static_cast<int>(RevocationState::SCHEDULERS_STOPPED));
+  persistent_kernel_waited = true;
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t enable_persistent_kernel_task_logging(
+    unsigned long long capacity) {
+  if (capacity == 0 || !persistent_kernel_waited) {
+    return cudaErrorInvalidValue;
+  }
+  if (global_runtime_config.task_execution_log != nullptr) {
+    return capacity == global_runtime_config.task_execution_log_capacity
+               ? cudaSuccess
+               : cudaErrorInvalidValue;
+  }
+  TaskExecutionLogEntry *entries = nullptr;
+  TaskExecutionLogControl *control = nullptr;
+  cudaError_t err = cudaMalloc(reinterpret_cast<void **>(&entries),
+                               sizeof(TaskExecutionLogEntry) * capacity);
+  if (err != cudaSuccess) return err;
+  err = cudaMalloc(reinterpret_cast<void **>(&control),
+                   sizeof(TaskExecutionLogControl));
+  if (err != cudaSuccess) {
+    cudaFree(entries);
+    return err;
+  }
+  err = cudaMemset(control, 0, sizeof(TaskExecutionLogControl));
+  if (err != cudaSuccess) {
+    cudaFree(control);
+    cudaFree(entries);
+    return err;
+  }
+  global_runtime_config.task_execution_log = entries;
+  global_runtime_config.task_execution_log_control = control;
+  global_runtime_config.task_execution_log_capacity = capacity;
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t collect_persistent_kernel_task_log(
+    unsigned char **records, unsigned long long *total_count,
+    unsigned long long *record_count, int *overflow) {
+  if (records == nullptr || total_count == nullptr || record_count == nullptr ||
+      overflow == nullptr || !persistent_kernel_waited ||
+      global_runtime_config.task_execution_log == nullptr ||
+      global_runtime_config.task_execution_log_control == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  *records = nullptr;
+  TaskExecutionLogControl control = {};
+  cudaError_t err = cudaMemcpy(&control,
+                               global_runtime_config.task_execution_log_control,
+                               sizeof(control), cudaMemcpyDeviceToHost);
+  if (err != cudaSuccess) return err;
+  unsigned long long copied =
+      std::min(control.count, global_runtime_config.task_execution_log_capacity);
+  size_t bytes = static_cast<size_t>(copied) * sizeof(TaskExecutionLogEntry);
+  unsigned char *host_records = bytes == 0 ? nullptr : new unsigned char[bytes];
+  if (bytes != 0) {
+    err = cudaMemcpy(host_records, global_runtime_config.task_execution_log,
+                     bytes, cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+      delete[] host_records;
+      return err;
+    }
+  }
+  err = cudaMemset(global_runtime_config.task_execution_log_control, 0,
+                   sizeof(TaskExecutionLogControl));
+  if (err != cudaSuccess) {
+    delete[] host_records;
+    return err;
+  }
+  *records = host_records;
+  *total_count = control.count;
+  *record_count = copied;
+  *overflow = control.overflow || control.count > copied;
   return cudaSuccess;
 }
 
 extern "C" void finalize_persistent_kernel() {
+  cudaFree(global_runtime_config.task_execution_log);
+  global_runtime_config.task_execution_log = nullptr;
+  cudaFree(global_runtime_config.task_execution_log_control);
+  global_runtime_config.task_execution_log_control = nullptr;
+  global_runtime_config.task_execution_log_capacity = 0;
   gpu_free(global_runtime_config.scheduler_checkpoints);
   global_runtime_config.scheduler_checkpoints = nullptr;
   gpu_free(global_runtime_config.scheduler_worker_queue_cursors);

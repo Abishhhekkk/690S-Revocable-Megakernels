@@ -168,6 +168,39 @@ static PyObject *wait_func(PyObject *self, PyObject *args) {
   Py_RETURN_NONE;
 }
 
+static PyObject *enable_task_logging_func(PyObject *self, PyObject *args) {
+  unsigned long long capacity;
+  if (!PyArg_ParseTuple(args, "K", &capacity)) return NULL;
+  cudaError_t err = enable_persistent_kernel_task_logging(capacity);
+  if (err != cudaSuccess) {
+    PyErr_Format(PyExc_RuntimeError, "enabling task logging failed: %s",
+                 cudaGetErrorString(err));
+    return NULL;
+  }
+  Py_RETURN_NONE;
+}
+
+static PyObject *collect_task_log_func(PyObject *self, PyObject *args) {
+  unsigned char *records = NULL;
+  unsigned long long total_count = 0, record_count = 0;
+  int overflow = 0;
+  cudaError_t err = collect_persistent_kernel_task_log(
+      &records, &total_count, &record_count, &overflow);
+  if (err != cudaSuccess) {
+    PyErr_Format(PyExc_RuntimeError, "collecting task log failed: %s",
+                 cudaGetErrorString(err));
+    return NULL;
+  }
+  PyObject *bytes = PyBytes_FromStringAndSize(
+      reinterpret_cast<char *>(records),
+      static_cast<Py_ssize_t>(record_count * 2 * sizeof(unsigned long long)));
+  delete[] records;
+  if (bytes == NULL) return NULL;
+  PyObject *result = Py_BuildValue("(OKi)", bytes, total_count, overflow);
+  Py_DECREF(bytes);
+  return result;
+}
+
 static PyObject *finalize_func(PyObject *self, PyObject *args) {
   finalize_persistent_kernel();
 
@@ -209,6 +242,8 @@ static PyMethodDef ModuleMethods[] = {
   {"launch_func", launch_func, METH_VARARGS, "launch persistent kernel"},
   {"request_revocation_func", request_revocation_func, METH_NOARGS, "request persistent kernel revocation"},
   {"wait_func", wait_func, METH_NOARGS, "wait for persistent kernel"},
+  {"enable_task_logging_func", enable_task_logging_func, METH_VARARGS, "enable completed task logging"},
+  {"collect_task_log_func", collect_task_log_func, METH_NOARGS, "collect completed task log"},
   {"finalize_func", finalize_func, METH_VARARGS, "finalize persistent kernel"},
   {"load_i32_acquire", load_i32_acquire, METH_VARARGS, "acquire-load int32"},
   {"store_i32_release", store_i32_release, METH_VARARGS, "release-store int32"},
@@ -3388,6 +3423,8 @@ class PersistentKernel:
         self.launch_func = getattr(mod, "launch_func")
         self.wait_func = getattr(mod, "wait_func")
         self.request_revocation_func = getattr(mod, "request_revocation_func")
+        self.enable_task_logging_func = getattr(mod, "enable_task_logging_func")
+        self.collect_task_log_func = getattr(mod, "collect_task_log_func")
         self.finalize_func = getattr(mod, "finalize_func")
         self.load_i32_acquire = getattr(mod, "load_i32_acquire")
         self.store_i32_release = getattr(mod, "store_i32_release")
@@ -3523,6 +3560,8 @@ class PersistentKernel:
         self.init_request_func = getattr(mod, "init_request_func")
         self.wait_func = getattr(mod, "wait_func")
         self.request_revocation_func = getattr(mod, "request_revocation_func")
+        self.enable_task_logging_func = getattr(mod, "enable_task_logging_func")
+        self.collect_task_log_func = getattr(mod, "collect_task_log_func")
         self.finalize_func = getattr(mod, "finalize_func")
         self.load_i32_acquire = getattr(mod, "load_i32_acquire")
         self.store_i32_release = getattr(mod, "store_i32_release")
@@ -3632,6 +3671,34 @@ class PersistentKernel:
     def wait(self) -> None:
         """Block until both persistent GPU streams have exited."""
         self.wait_func()
+
+    def enable_task_logging(self, capacity: int) -> None:
+        """Enable a bounded per-task log before launching the kernel.
+
+        Each completed worker task is recorded once as (launch_id, task_id).
+        Call after wait() to collect a chunk; overflow is reported explicitly.
+        """
+        if self.__finalized__:
+            raise RuntimeError("persistent kernel is finalized")
+        self.enable_task_logging_func(int(capacity))
+
+    def collect_task_log(self):
+        """Return completed records and overflow status; call only after wait()."""
+        import struct
+        raw, total_count, overflow = self.collect_task_log_func()
+        records = list(struct.iter_unpack("<QQ", raw))
+        return {"records": records, "total_count": total_count, "overflow": bool(overflow)}
+
+    def write_task_log(self, path) -> dict:
+        """Collect records after wait() and append them as CSV rows."""
+        import csv
+        result = self.collect_task_log()
+        with open(path, "a", newline="") as log_file:
+            writer = csv.writer(log_file)
+            if log_file.tell() == 0:
+                writer.writerow(["launch_id", "task_id"])
+            writer.writerows(result["records"])
+        return {"total_count": result["total_count"], "overflow": result["overflow"]}
 
     def finalize(self):
         assert not self.__finalized__
