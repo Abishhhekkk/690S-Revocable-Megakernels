@@ -1,56 +1,4 @@
 #!/usr/bin/env python3
-"""C3: configurable workload generator for urgent + background LLM requests.
-
-Usage:
-    python workload/gen.py workload/configs/poisson.json -o results/wl/poisson.jsonl
-    python workload/gen.py workload/configs/bursty.json --seed 3 --duration 30 -o out.jsonl
-    python workload/gen.py --list-presets
-
-Output: one JSON object per line, sorted by arrival time:
-    {"id": 17, "cls": "urgent", "arrival_s": 1.2345, "prompt_len": 64,
-     "output_len": 16, "deadline_ms": 50.0, "priority": 0}
-A first line {"_meta": {...}} records the config and seed so every sweep is
-reproducible from the file alone. Read files back with load_workload().
-
-Config (JSON):
-{
-  "seed": 0,
-  "duration_s": 60,            # arrivals are generated in [0, duration_s)
-  "max_seq_len": 512,          # prompt_len + output_len is clamped to this
-  "classes": {
-    "<name>": {
-      "priority": 0,           # lower = more urgent (0 = urgent)
-      "deadline_ms": 50,       # TTFT target; null for best-effort background
-      "arrival":    {...},     # see ARRIVALS below
-      "prompt_len": {...},     # see LENGTHS below
-      "output_len": {...}
-    }, ...
-  }
-}
-
-ARRIVALS
-  {"type": "poisson", "rate": 2.0}                      rate in requests/s
-  {"type": "bursty", "rate_on": 20, "rate_off": 0.5,    on/off Markov-modulated
-   "mean_on_s": 1.0, "mean_off_s": 4.0}                 Poisson (MMPP-2)
-  {"type": "gamma", "rate": 2.0, "cv": 3.0}             renewal process; cv > 1 is bursty
-  {"type": "random", "count": 20, "min_gap_s": 0.0}     `count` arrivals uniform in the window
-  {"type": "periodic", "interval_s": 0.5, "jitter_s": 0}
-  {"type": "batch", "count": 8, "at_s": 0.0}            `count` requests at once (steady
-                                                        background decode / large batch)
-  {"type": "trace", "path": "trace.csv",                replay a public trace (CSV);
-   "time_col": "TIMESTAMP", "speedup": 1.0,             Azure LLM inference trace columns
-   "prompt_col": "ContextTokens",                       by default; timestamps may be
-   "output_col": "GeneratedTokens",                     seconds or ISO-8601 datetimes
-   "offset_s": 0, "max_requests": null}
-
-LENGTHS (tokens; a trace class may omit them to use the trace's columns)
-  {"dist": "fixed", "value": 128}
-  {"dist": "uniform", "lo": 32, "hi": 256}              inclusive
-  {"dist": "lognormal", "median": 128, "sigma": 0.8, "lo": 1, "hi": 4096}
-  {"dist": "choice", "values": [64, 256, 1024], "weights": [0.5, 0.3, 0.2]}
-
-Only the standard library is used, so this runs anywhere (login node is fine).
-"""
 import argparse
 import csv
 import json
@@ -63,7 +11,6 @@ from pathlib import Path
 PRESET_DIR = Path(__file__).resolve().parent / "configs"
 
 
-# ---------------------------------------------------------------- arrivals --
 def arr_poisson(rng, spec, T):
     rate, t, out = float(spec["rate"]), 0.0, []
     if rate <= 0:
@@ -76,7 +23,6 @@ def arr_poisson(rng, spec, T):
 
 
 def arr_bursty(rng, spec, T):
-    """Two-state MMPP: exponential on/off sojourns, Poisson within each."""
     r_on, r_off = float(spec["rate_on"]), float(spec.get("rate_off", 0.0))
     m_on, m_off = float(spec["mean_on_s"]), float(spec["mean_off_s"])
     on = spec.get("start_on", rng.random() < m_on / (m_on + m_off))
@@ -95,10 +41,9 @@ def arr_bursty(rng, spec, T):
 
 
 def arr_gamma(rng, spec, T):
-    """Gamma renewal process with mean 1/rate and coefficient of variation cv."""
     rate, cv = float(spec["rate"]), float(spec.get("cv", 1.0))
-    k = 1.0 / (cv * cv)               # shape
-    theta = 1.0 / (rate * k)          # scale, so mean gap = k * theta = 1/rate
+    k = 1.0 / (cv * cv)
+    theta = 1.0 / (rate * k)
     t, out = 0.0, []
     while True:
         t += rng.gammavariate(k, theta)
@@ -111,7 +56,6 @@ def arr_random(rng, spec, T):
     n, gap = int(spec["count"]), float(spec.get("min_gap_s", 0.0))
     if gap <= 0:
         return sorted(rng.uniform(0, T) for _ in range(n))
-    # uniform order statistics on the reduced window, then re-insert gaps
     span = T - gap * (n - 1)
     if span <= 0:
         raise ValueError(f"random: {n} arrivals with min_gap_s={gap} do not fit in {T}s")
@@ -140,7 +84,6 @@ def _parse_time(v):
         return float(v)
     except ValueError:
         v = v.strip().replace("Z", "+00:00")
-        # Azure traces have 7 fractional digits; datetime takes at most 6
         if "." in v:
             head, frac = v.split(".", 1)
             digits = "".join(ch for ch in frac if ch.isdigit())
@@ -150,10 +93,9 @@ def _parse_time(v):
 
 
 def arr_trace(rng, spec, T):
-    """Returns (times, [(prompt, output) or None])."""
     path = Path(spec["path"]).expanduser()
     if not path.is_absolute() and not path.exists():
-        path = PRESET_DIR.parent.parent / path   # relative to the repo root
+        path = PRESET_DIR.parent.parent / path
     tcol = spec.get("time_col", "TIMESTAMP")
     pcol = spec.get("prompt_col", "ContextTokens")
     ocol = spec.get("output_col", "GeneratedTokens")
@@ -188,7 +130,6 @@ ARRIVALS = {"poisson": arr_poisson, "bursty": arr_bursty, "gamma": arr_gamma,
             "random": arr_random, "periodic": arr_periodic, "batch": arr_batch}
 
 
-# ----------------------------------------------------------------- lengths --
 def sample_len(rng, spec):
     d = spec.get("dist", "fixed")
     if d == "fixed":
@@ -206,14 +147,11 @@ def sample_len(rng, spec):
     return min(int(hi), v) if hi is not None else v
 
 
-# ---------------------------------------------------------------- generate --
 def generate(cfg, seed=None, duration=None):
     seed = cfg.get("seed", 0) if seed is None else seed
     T = float(cfg.get("duration_s", 60) if duration is None else duration)
     max_seq = cfg.get("max_seq_len")
     reqs = []
-    # one independent RNG stream per class, so adding a class does not
-    # perturb the arrivals of the others
     for ci, (name, c) in enumerate(sorted(cfg["classes"].items())):
         rng = random.Random(f"{seed}:{name}")
         a = c["arrival"]
@@ -255,7 +193,6 @@ def write_workload(path, meta, reqs):
 
 
 def load_workload(path):
-    """Returns (meta, requests) from a file written by write_workload."""
     meta, reqs = {}, []
     with open(path) as f:
         for line in f:

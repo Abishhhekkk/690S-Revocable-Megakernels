@@ -1,15 +1,3 @@
-"""No-megakernel baseline: the same background and urgent workloads with plain HF
-transformers (one kernel launch per op), greedy, decode to a fixed length like MPK.
-
-  eager     DynamicCache, no compile (what most people run)
-  compiled  StaticCache + torch.compile reduce-overhead (CUDA graphs): the strong baseline
-
-Ordinary serving can preempt between decode steps for free, so its urgent latency with
-step-level preemption is about one background step + the urgent request alone. We report
-that bound next to the throughput the megakernel gives up.
-
-    python e2e/hf_baseline.py --model Qwen/Qwen3-1.7B --bg-seq 512 --mode compiled --out x.json
-"""
 import argparse
 import json
 import os
@@ -23,7 +11,7 @@ TEXT = ("Item {i}: the quick brown fox jumps over the lazy dog while the committ
         "the quarterly report on infrastructure spending. ")
 
 
-def prompt_ids(tok, n, salt):  # same prompts as e2e/partial_yield.py
+def prompt_ids(tok, n, salt):
     return tok("".join(TEXT.format(i=salt * 1000 + i) for i in range(n // 8 + 4))).input_ids[:n]
 
 
@@ -63,7 +51,7 @@ def main():
     with torch.inference_mode():
         for name, ids, new in (("bg", bg, bg_new), ("urgent", ur, ur_new)):
             t0 = time.perf_counter()
-            for _ in range(2):                                   # warm-up / compile
+            for _ in range(2):
                 timed_generate(model, ids, new, static)
             R[f"{name}_warmup_s"] = time.perf_counter() - t0
             ms = [timed_generate(model, ids, new, static)[0] for _ in range(a.trials)]

@@ -1,6 +1,4 @@
 #!/bin/bash
-# C baselines: priority stream, static split, and stock MPK vs our patched MPK (no yield).
-#   mkdir -p logs && sbatch e2e/baselines.sbatch
 #SBATCH --job-name=c_baselines
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -14,7 +12,7 @@
 set -euo pipefail
 REPO="${SLURM_SUBMIT_DIR:-$PWD}"
 PATCHED="${MPK_A3:-$HOME/mirage-a3}"
-STOCK="${MPK_STOCK:-$HOME/mirage-stock}"     # upstream ed771bda + 0002 (sm80 attention fix) only
+STOCK="${MPK_STOCK:-$HOME/mirage-stock}"
 OUT="$REPO/results/baselines-${SLURM_JOB_ID:-local}"
 CACHE="$REPO/results/kernel_cache_py2"
 CACHE_STOCK="$REPO/results/kernel_cache_stock"
@@ -32,7 +30,6 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 mkdir -p "$OUT" "$CACHE" "$CACHE_STOCK"
 show() { grep -E "^RESULT|^\[(prio|split)\]|Error|error:|Traceback" || true; }
 
-# patched tree: priority stream + static split
 export MIRAGE_HOME="$PATCHED" PYTHONPATH="$PATCHED/python"
 python "$REPO/e2e/baselines.py" compile --cache "$CACHE"
 for mode in prio split; do
@@ -41,7 +38,6 @@ for mode in prio split; do
         --trials "${TRIALS:-10}" --out "$OUT/$mode.json" 2>&1 | show
 done
 
-# stock vs patched, background alone, interleaved
 MIRAGE_HOME="$STOCK" PYTHONPATH="$STOCK/python" \
     python "$REPO/e2e/partial_yield.py" compile --bg-only --cache "$CACHE_STOCK"
 echo "== stock vs patched (background alone)"

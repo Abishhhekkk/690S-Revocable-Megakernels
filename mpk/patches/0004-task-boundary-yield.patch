@@ -1,5 +1,5 @@
 diff --git a/include/mirage/persistent_kernel/persistent_kernel.cuh b/include/mirage/persistent_kernel/persistent_kernel.cuh
-index f65e2b99..d6edc752 100644
+index c65c2940..e9bedaef 100644
 --- a/include/mirage/persistent_kernel/persistent_kernel.cuh
 +++ b/include/mirage/persistent_kernel/persistent_kernel.cuh
 @@ -40,6 +40,7 @@
@@ -10,12 +10,10 @@ index f65e2b99..d6edc752 100644
  #include <mutex>
  #include <thread>
  #include <unistd.h>
-@@ -1180,8 +1181,16 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+@@ -1178,8 +1179,14 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
        queue_len = num_loaded_tasks;
      }
      TaskDesc *task_desc = task_descs + queue_pos;
-+    // Task-boundary yield: stop before this task (it has not run) when a
-+    // revocation is requested, including while waiting on its dependency.
 +    bool const yield_at_task = config.yield_mode == 1;
 +    if (threadIdx.x == 0 && yield_at_task &&
 +        get_revocation_state(config) >=
@@ -28,7 +26,7 @@ index f65e2b99..d6edc752 100644
        if (task_desc->dependent_event != EVENT_INVALID_ID) {
          // Wait until the event has been triggered enough times
          EventId event_id = task_desc->dependent_event;
-@@ -1204,12 +1213,35 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+@@ -1202,12 +1209,35 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
            while (actual_counts < needed_counts) {
              actual_counts =
                  ld_acquire_sys_u64(&config.all_event_counters[event_index]);
@@ -64,9 +62,9 @@ index f65e2b99..d6edc752 100644
  
  #ifdef MPK_ENABLE_PROFILING
      if (task_desc->task_type != TASK_TERMINATE) {
-@@ -2088,6 +2120,13 @@ extern "C" void
+@@ -2079,6 +2109,13 @@ extern "C" void
+   // Initialize worker queue last task id
    // Each worker now maintains a local and a remote worker queue
-   // Allocate persistent revocation control state.
    global_runtime_config.resume_mode = 0;
 +  {
 +    char const *mode = std::getenv("MPK_YIELD_MODE");
@@ -79,14 +77,14 @@ index f65e2b99..d6edc752 100644
        gpu_malloc<RevocationControl>(sizeof(RevocationControl));
    global_runtime_config.scheduler_checkpoints =
 diff --git a/include/mirage/persistent_kernel/runtime_header.h b/include/mirage/persistent_kernel/runtime_header.h
-index 8fffe45d..d2fee621 100644
+index 8fffe45d..091c8a1f 100644
 --- a/include/mirage/persistent_kernel/runtime_header.h
 +++ b/include/mirage/persistent_kernel/runtime_header.h
 @@ -453,6 +453,7 @@ struct RuntimeConfig {
    int *scheduler_states;
    unsigned long long *scheduler_worker_queue_cursors;
    int resume_mode;
-+  int yield_mode; // 1 = stop workers at the next task boundary, 0 = drain queues
++  int yield_mode;
  
    int num_workers, num_local_schedulers, num_remote_schedulers, num_graphs;
    int num_gpus, my_gpu_id;

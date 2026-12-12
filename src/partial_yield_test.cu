@@ -1,40 +1,3 @@
-// B3/B4 test: partial yield and capacity restore on the toy megakernel.
-//
-//   toy_partial_yield [--mode M] [--chains C] [--layers L] [--task-cycles N]
-//                     [--release K] [--delay-ms D] [--pause-ms P] [--urgent-cycles U] [--prefix P]
-//
-// The workload is C independent chains of L dependent tasks (a "background
-// decode"). While it runs, the host asks for K workers to be released, a stub
-// urgent kernel runs on the freed SMs, and the helper kernel then restores
-// capacity. Modes:
-//
-//   partial              release K -> urgent kernel -> helper restore -> finish
-//   full_during_partial  release K -> urgent kernel running -> FULL yield -> resume
-//   helper_then_full     release K -> urgent -> helper launch + immediate FULL yield -> resume
-//   race_full            release K and FULL yield requested back to back -> resume
-//   full_yield           no partial yield: one FULL yield, then resume (B2 baseline)
-//   repeated_yield       --yields N full yields, each followed by a resume (B2)
-//   over_release         ask for MORE releases than there are workers: exactly
-//                        num_sms-1 must be released (the last worker is never
-//                        released), then urgent kernel + helper restore as in `partial`
-//
-// B2 fault injection (only in a build with -DB2_INJECTION): --inject NAME corrupts
-// scheduler state while the kernel is stopped (or, for helper_slot0, changes how
-// helpers pick their slot). The run must then be reported as FAILED by this
-// program AND by tools/checker.py. See tools/run_b2_suite.py.
-//   lost_task      drop a queued READY task                -> chain stalls, watchdog
-//   stale_counter  raise a waiting task's dependency count -> never becomes ready
-//   early_task     make a not-yet-ready task READY + queue -> dependency violation
-//   dup_exec       re-queue an already DONE task           -> executes twice
-//   helper_slot0   all helpers claim worker slot 0         -> overlapping slot
-//   dup_enqueue    queue a READY task twice  (TOLERATED: the CAS gate hides it,
-//                  so this run must still PASS - a no-false-positive test)
-//
-// Every mode must end with all tasks executed exactly once. The task log is
-// written to <prefix>_log.bin / <prefix>_graph.json for tools/checker.py.
-//
-// Build with logging on (the default): -DENABLE_TASK_LOG=ON.
-
 #ifndef ENABLE_TASK_LOG
 #error "partial_yield_test needs -DENABLE_TASK_LOG=ON (the checker needs the task log)"
 #endif
@@ -72,9 +35,6 @@
         }                                                     \
     } while (0)
 
-// =============================================================
-// STUB URGENT KERNEL
-// =============================================================
 
 struct UrgentRecord {
     unsigned long long start_ns;
@@ -83,9 +43,6 @@ struct UrgentRecord {
     unsigned int pad;
 };
 
-// Stands in for the real urgent kernel (Part D1). It is launched with the same
-// dynamic shared memory as the persistent kernel, so a block can only run on an
-// SM that has no persistent worker, i.e. on an SM freed by the partial yield.
 __global__ void urgent_stub(UrgentRecord* records,
                             unsigned long long cycles) {
 
@@ -106,7 +63,6 @@ __global__ void urgent_stub(UrgentRecord* records,
     unsigned long long start = clock64();
 
     while (clock64() - start < cycles) {
-        // Simulated urgent work.
     }
 
     r.end_ns = get_global_time();
@@ -114,9 +70,6 @@ __global__ void urgent_stub(UrgentRecord* records,
     records[blockIdx.x] = r;
 }
 
-// =============================================================
-// HOST HELPERS
-// =============================================================
 
 struct Args {
     std::string mode = "partial";
@@ -124,12 +77,12 @@ struct Args {
     int chains = 32;
     int layers = 24;
     unsigned long long task_cycles = 10000000ULL;
-    int release = 0;                         // 0 = num_sms - 8
+    int release = 0;
     int delay_ms = 40;
-    int pause_ms = 0;   // host pause between a full yield and its resume
+    int pause_ms = 0;
     unsigned long long urgent_cycles = 20000000ULL;
-    int yields = 3;                          // repeated_yield: number of full yields
-    std::string inject = "";                 // B2 fault injection (needs -DB2_INJECTION)
+    int yields = 3;
+    std::string inject = "";
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -214,11 +167,6 @@ static void check(bool condition, const char* what) {
 }
 
 #ifdef B2_INJECTION
-// =============================================================
-// B2 FAULT INJECTION (host side, kernel stopped)
-// =============================================================
-// Corrupts the scheduler state between a yield and the resume, the way a buggy
-// yield/resume implementation would. Nothing here exists in the normal build.
 
 static void inject_fault(const std::string& name, int layers,
                          Task* device_tasks, int num_tasks, TaskQueue* device_queue) {
@@ -240,12 +188,12 @@ static void inject_fault(const std::string& name, int layers,
     if (name == "lost_task") {
         if (q.head < q.tail) {
             victim = q.tasks[q.head % MAX_TASKS];
-            q.head++;                       // the entry vanishes, task stays READY
+            q.head++;
         }
     } else if (name == "dup_enqueue") {
         if (q.head < q.tail) {
             victim = q.tasks[q.head % MAX_TASKS];
-            push(victim);                   // same READY task queued twice
+            push(victim);
         }
     } else if (name == "dup_exec") {
         for (int i = 0; i < num_tasks; i++) {
@@ -255,11 +203,10 @@ static void inject_fault(const std::string& name, int layers,
             }
         }
         if (victim >= 0) {
-            t[victim].state = TASK_READY;   // a finished task is queued again
+            t[victim].state = TASK_READY;
             push(victim);
         }
     } else if (name == "early_task" || name == "stale_counter") {
-        // successor of a queued task: not ready yet (still waits for that task)
         for (unsigned long long i = q.head; i < q.tail; i++) {
             int id = q.tasks[i % MAX_TASKS];
             if (id % layers != layers - 1 && t[id + 1].state == TASK_WAITING) {
@@ -269,16 +216,15 @@ static void inject_fault(const std::string& name, int layers,
         }
         if (victim >= 0) {
             if (name == "early_task") {
-                t[victim].state = TASK_READY;   // runs before its dependency finished
+                t[victim].state = TASK_READY;
                 if (q.head == 0) {
                     fprintf(stderr, "ERROR: queue head is 0, cannot insert at the front\n");
                     exit(EXIT_FAILURE);
                 }
-                // put it at the FRONT so it starts together with its predecessor
                 q.head--;
                 q.tasks[q.head % MAX_TASKS] = victim;
             } else {
-                t[victim].remaining_dependencies += 1;   // never reaches zero
+                t[victim].remaining_dependencies += 1;
             }
         }
     }
@@ -298,9 +244,6 @@ static void inject_fault(const std::string& name, int layers,
 }
 #endif
 
-// =============================================================
-// MAIN
-// =============================================================
 
 int main(int argc, char** argv) {
 
@@ -321,9 +264,6 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
-    // ---------------------------------------------------------
-    // device and launch configuration
-    // ---------------------------------------------------------
 
     int device = 0;
 
@@ -383,11 +323,10 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
-    // over_release asks for more than can be released; only num_sms-1 may leave.
     const int k_request = mode_over ? num_sms + 3 : k;
 
     if (mode_over) {
-        k = num_sms - 1;     // from here on: number of workers expected to be released
+        k = num_sms - 1;
     }
 
     if (args.chains < 1 || args.chains >= MAX_TASKS) {
@@ -400,9 +339,6 @@ int main(int argc, char** argv) {
            prop.name, num_sms, args.mode.c_str(),
            args.chains, args.layers, k);
 
-    // ---------------------------------------------------------
-    // task graph: `chains` independent chains of `layers` tasks
-    // ---------------------------------------------------------
 
     const int num_tasks = args.chains * args.layers;
 
@@ -428,9 +364,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---------------------------------------------------------
-    // device memory
-    // ---------------------------------------------------------
 
     Task* device_tasks = nullptr;
     TaskQueue* device_queue = nullptr;
@@ -449,7 +382,6 @@ int main(int argc, char** argv) {
                           sizeof(Task) * num_tasks,
                           cudaMemcpyHostToDevice));
 
-    // task log (B1)
     const uint32_t LOG_CAPACITY = 4096;
 
     if ((uint32_t)num_tasks * 2 > LOG_CAPACITY) {
@@ -474,8 +406,6 @@ int main(int argc, char** argv) {
                           cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpyToSymbol(g_task_log, &device_log, sizeof(TaskLog*)));
 
-    // streams: the main kernel uses the legacy default stream; everything else
-    // is non-blocking so it can run while the main kernel occupies the GPU.
     cudaStream_t control_stream = nullptr;
     cudaStream_t urgent_stream = nullptr;
     cudaStream_t helper_stream = nullptr;
@@ -484,9 +414,6 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaStreamCreateWithFlags(&urgent_stream, cudaStreamNonBlocking));
     CUDA_CHECK(cudaStreamCreateWithFlags(&helper_stream, cudaStreamNonBlocking));
 
-    // ---------------------------------------------------------
-    // initialize scheduler and control block
-    // ---------------------------------------------------------
 
     initialize_scheduler<<<1, 1>>>(device_tasks, num_tasks, device_queue,
                                    device_completed);
@@ -502,10 +429,6 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(device_control, &init_control,
                           sizeof(SchedulerControl), cudaMemcpyHostToDevice));
 
-    // ---------------------------------------------------------
-    // shared memory: one persistent block per SM. The urgent stub and the helper
-    // use the same size, so they can only run on an SM without a persistent block.
-    // ---------------------------------------------------------
 
     size_t dynamic_smem_bytes = prop.sharedMemPerMultiprocessor / 2 + 1;
 
@@ -550,9 +473,6 @@ int main(int argc, char** argv) {
         &device_control
     };
 
-    // ---------------------------------------------------------
-    // launch the background workload
-    // ---------------------------------------------------------
 
 #ifdef B2_INJECTION
     if (args.inject == "helper_slot0") {
@@ -572,9 +492,6 @@ int main(int argc, char** argv) {
 
     std::this_thread::sleep_for(std::chrono::milliseconds(args.delay_ms));
 
-    // ---------------------------------------------------------
-    // partial yield request
-    // ---------------------------------------------------------
 
     const size_t off_release = offsetof(SchedulerControl, release_pending);
     const size_t off_yield = offsetof(SchedulerControl, yield_requested);
@@ -591,14 +508,11 @@ int main(int argc, char** argv) {
     }
 
     if (mode_plain_yield) {
-        // plain full yield (no partial phase)
         write_control_int(device_control, off_yield, 1, control_stream);
     } else if (mode_race) {
-        // Full yield right behind the partial request: partial and full yield race.
         write_control_int(device_control, off_yield, 1, control_stream);
     } else {
 
-        // wait until K workers have left (or the kernel ended first)
         SchedulerControl c{};
 
         while (true) {
@@ -623,8 +537,6 @@ int main(int argc, char** argv) {
         release_ms = ms_between(t_req, std::chrono::steady_clock::now());
 
         if (mode_over) {
-            // Give a (buggy) release of the last worker time to happen, then check
-            // and cancel the unsatisfied remainder of the request.
             std::this_thread::sleep_for(std::chrono::milliseconds(3));
 
             c = read_control(device_control, control_stream);
@@ -648,9 +560,6 @@ int main(int argc, char** argv) {
             return EXIT_FAILURE;
         }
 
-        // -----------------------------------------------------
-        // urgent kernel on the freed SMs
-        // -----------------------------------------------------
 
         auto t_u0 = std::chrono::steady_clock::now();
 
@@ -660,7 +569,6 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaGetLastError());
 
         if (mode_full_during) {
-            // full yield while the urgent kernel is running on the freed SMs
             write_control_int(device_control, off_yield, 1, control_stream);
         }
 
@@ -671,8 +579,6 @@ int main(int argc, char** argv) {
 
         std::vector<UrgentRecord> urgent(k);
 
-        // NOTE: must be async on a non-default stream. A plain cudaMemcpy runs in the
-        // legacy default stream and would wait for the whole main megakernel to finish.
         CUDA_CHECK(cudaMemcpyAsync(urgent.data(), device_urgent,
                                    sizeof(UrgentRecord) * k,
                                    cudaMemcpyDeviceToHost, urgent_stream));
@@ -690,9 +596,6 @@ int main(int argc, char** argv) {
         printf("Urgent kernel: %d blocks ran on %zu distinct SMs, "
                "took %.3f ms\n", k, urgent_sms.size(), urgent_ms);
 
-        // -----------------------------------------------------
-        // B4: restore capacity with a small helper launch
-        // -----------------------------------------------------
 
         if (mode_partial || mode_helper_full || mode_over) {
 
@@ -709,7 +612,6 @@ int main(int argc, char** argv) {
                 printf("Helper kernel launched with %d blocks\n", k);
 
                 if (mode_helper_full) {
-                    // full yield arrives while the helper is joining
                     write_control_int(device_control, off_yield, 1, control_stream);
                 }
 
@@ -720,7 +622,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // wait for the main kernel (and any helper/urgent work)
     CUDA_CHECK(cudaDeviceSynchronize());
 
     SchedulerControl after_first = read_control(device_control, control_stream);
@@ -729,9 +630,6 @@ int main(int argc, char** argv) {
     int yields_done = 0;
     int resumes = 0;
 
-    // ---------------------------------------------------------
-    // full yield happened: resume with a relaunch (repeat for repeated_yield)
-    // ---------------------------------------------------------
 
     if (!mode_partial && !mode_over) {
 
@@ -813,9 +711,6 @@ int main(int argc, char** argv) {
     printf("\nTotal wall time %.1f ms%s\n", ms_between(t_launch, t_end),
            resumed ? " (including resume)" : "");
 
-    // ---------------------------------------------------------
-    // collect results
-    // ---------------------------------------------------------
 
     SchedulerControl final_control = read_control(device_control, control_stream);
 
@@ -848,9 +743,6 @@ int main(int argc, char** argv) {
                               cudaMemcpyDeviceToHost));
     }
 
-    // ---------------------------------------------------------
-    // validation
-    // ---------------------------------------------------------
 
     printf("\n========== VALIDATION (%s) ==========\n", args.mode.c_str());
 
@@ -879,7 +771,6 @@ int main(int argc, char** argv) {
         check(final_control.helper_workers == k,
               "all K helper blocks joined (kernel still RUNNING when they started)");
 
-        // helper blocks log worker slot >= num_sms and launch_id 100
         int helper_tasks = 0;
 
         for (const TaskRecord& r : records) {
@@ -895,7 +786,6 @@ int main(int argc, char** argv) {
 
     if (did_urgent) {
 
-        // released SMs
         std::set<unsigned int> released_sms;
 
         for (int i = 0; i < std::min(final_control.released_workers,
@@ -903,7 +793,6 @@ int main(int argc, char** argv) {
             released_sms.insert((unsigned int)final_control.released_sm[i]);
         }
 
-        // after a resume the control block was reset; use the first-launch snapshot
         if (resumed) {
             released_sms.clear();
 
@@ -923,7 +812,6 @@ int main(int argc, char** argv) {
 
         check(subset, "urgent kernel ran only on SMs freed by the partial yield");
 
-        // background tasks that STARTED while the urgent kernel was running
         int started_during = 0;
 
         for (const TaskRecord& r : records) {
@@ -936,17 +824,12 @@ int main(int argc, char** argv) {
         printf("  info: %d background tasks started during the urgent window\n",
                started_during);
 
-        // In modes that fully yield during the urgent window, background work
-        // stops by design, so this check applies to the partial mode only.
         if (mode_partial || mode_over) {
             check(started_during > 0,
                   "background decoding kept running during the urgent window");
         }
     }
 
-    // ---------------------------------------------------------
-    // write log + graph for tools/checker.py
-    // ---------------------------------------------------------
 
     {
         std::string log_path = args.prefix + "_log.bin";

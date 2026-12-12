@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""A3 on A100: yield/resume MPK mid-decode and check the output is unchanged.
-
-Run (inside a GPU job, with PYTHONPATH pointing at the A3 MPK tree):
-    python profiling/a3_yield_test.py run <out_stem> --yields N --gap-ms G --pause-ms P \
-        -- <run_batch_perf.py> [its args...]
-    python profiling/a3_yield_test.py compare <ref_stem> <stem> [<stem> ...]
-
-`run` executes MPK's run_batch_perf.py. After MPK launches, it waits G ms,
-calls request_revocation() + wait() (yield), keeps the GPU free for P ms,
-then resume(), N times. It saves <out_stem>.tokens.npy and <out_stem>.json
-(per-yield latency, resume time, total time). N=0 is the uninterrupted
-reference.
-
-`compare` checks every run's tokens are bit-identical to the reference.
-"""
 import json
 import os
 import sys
@@ -40,21 +25,21 @@ def run(stem, yields, gap_ms, pause_ms, script, script_args, random_gap=False, p
             try:
                 self.request_revocation()
                 self.wait()
-            except RuntimeError as e:   # kernel finished before the yield
+            except RuntimeError as e:
                 ev["error"] = str(e)
                 events.append(ev)
                 break
             b = time.perf_counter()
             ev["yield_ms"] = (b - a) * 1e3
             ev["checkpoint"] = bool(self.checkpoint_available)
-            time.sleep(pause_ms / 1e3)  # GPU is free here (urgent work would run)
+            time.sleep(pause_ms / 1e3)
             c = time.perf_counter()
             self.resume()
             d = time.perf_counter()
             ev["resume_call_ms"] = (d - c) * 1e3
             ev["t_since_launch_ms"] = (a - t0) * 1e3
             events.append(ev)
-        self.wait()                     # natural completion
+        self.wait()
         events.append({"done_ms": (time.perf_counter() - t0) * 1e3})
 
     pkm.PersistentKernel.__call__ = call_with_yields
@@ -69,8 +54,6 @@ def run(stem, yields, gap_ms, pause_ms, script, script_args, random_gap=False, p
     sys.argv = [script] + script_args
     src = open(script).read()
     if prompt_len > 1:
-        # run_batch_perf.py hardcodes a 1-token prompt; swap in prompt_len
-        # deterministic tokens (same setup as MPK's demo.py otherwise).
         old = ('    assert prompt_len == 1, f"Expected 1-token prompt, got {prompt_len} tokens"\n')
         assert old in src, "run_batch_perf.py prompt code changed"
         src = src.replace(old, (

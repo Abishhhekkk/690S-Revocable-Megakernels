@@ -1,23 +1,4 @@
 #!/usr/bin/env python3
-"""B2: validate the correctness checker on the real toy megakernel (GPU needed).
-
-Two halves, both judged by BOTH the test program's own validation and the
-independent tools/checker.py:
-
-  CLEAN runs   (toy_partial_yield)      must PASS everywhere  -> no false positives
-               partial / full_during_partial / helper_then_full / race_full /
-               over_release / full_yield / repeated_yield(--yields 5), each repeated.
-  FAULT runs   (toy_partial_yield_b2)   a planted bug must be CAUGHT by both:
-               lost_task, stale_counter, early_task, dup_exec, helper_slot0
-               and one TOLERATED fault (dup_enqueue) that must still PASS:
-               the CAS gate hides a duplicate queue entry, so flagging it
-               would be a false positive.
-
-Usage (from the build dir, or give paths):
-    python tools/run_b2_suite.py --build build/a100 [--repeat 3] [--out DIR]
-
-Exit status 0 only if every expectation held.
-"""
 import argparse
 import os
 import subprocess
@@ -33,17 +14,14 @@ CLEAN = [
     ("race_full", []),
     ("over_release", []),
     ("full_yield", []),
-    # pause longer than the 5 s watchdog between yield and resume: must not trip it
     ("full_yield", ["--pause-ms", "6000"]),
-    # long enough that every yield lands before the workload ends (critical path = layers x task time)
     ("repeated_yield", ["--yields", "4", "--chains", "16", "--layers", "80"]),
 ]
 
-# (name, mode, extra args, must_be_caught)
 FAULTS = [
     ("lost_task", "full_yield", [], True),
     ("stale_counter", "full_yield", [], True),
-    ("early_task", "full_yield", [], "checker"),   # dependency order is the checker's job
+    ("early_task", "full_yield", [], "checker"),
     ("dup_exec", "full_yield", [], True),
     ("helper_slot0", "partial", [], True),
     ("dup_enqueue", "full_yield", [], False),
@@ -59,12 +37,10 @@ def run(cmd, cwd, timeout):
 
 
 def one(exe, mode, extra, prefix, outdir, timeout=120):
-    """Run the program and the checker. Returns (prog_pass, checker_pass, crashed, text)."""
     rc, out = run([exe, "--mode", mode, "--prefix", prefix] + extra, outdir, timeout)
     with open(os.path.join(outdir, prefix + ".stdout.txt"), "w") as f:
         f.write(out)
     prog_pass = rc == 0 and ("PASS: partial yield test" in out)
-    # a run that ended in a CUDA error / bad argument / no verdict is not a "detection"
     crashed = ("FAIL: partial yield test" not in out) and ("PASS: partial yield test" not in out)
     log, graph = prefix + "_log.bin", prefix + "_graph.json"
     if crashed or not os.path.exists(os.path.join(outdir, log)):
@@ -87,7 +63,7 @@ def main():
     os.makedirs(out, exist_ok=True)
     normal = os.path.join(build, "toy_partial_yield")
     b2 = os.path.join(build, "toy_partial_yield_b2")
-    if os.name == "nt":   # Windows: executables end in .exe
+    if os.name == "nt":
         normal += ".exe"
         b2 += ".exe"
     for e in (normal, b2):
@@ -95,7 +71,7 @@ def main():
             sys.exit(f"missing executable {e} (build with -DENABLE_TASK_LOG=ON; with the "
                      f"Visual Studio generator use --build build\\Release)")
 
-    results = []   # (label, expectation, ok, detail)
+    results = []
 
     print("== CLEAN runs: checker and program must both PASS ==")
     for mode, extra in CLEAN:

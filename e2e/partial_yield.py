@@ -1,20 +1,3 @@
-"""Partial yield on MPK (drain version): release some background workers, run the urgent
-request on the freed SMs while the background keeps decoding, then restore.
-
-Needs MPK with patch 0005 (PersistentKernel.release_workers / partial_yield). The
-background runs 96 workers under 48 schedulers (2 each); a scheduler keeps at least one
-worker, so at most 48 workers can be released. Releasing worker 2s+1 takes one from
-each of the first K schedulers.
-
-    python e2e/partial_yield.py compile --cache results/kernel_cache_py
-    python e2e/partial_yield.py run --cache results/kernel_cache_py --out py.json
-
-Checks (background outputs compared on rows that are deterministic across reference runs):
-  P1  release, run to completion with the remaining workers       -> identical outputs
-  P2  release, then full yield + resume with all workers (restore) -> identical outputs
-  P3  release, urgent kernel on the freed SMs, restore             -> both outputs identical
-  and, for comparison, F: full task-boundary yield + full-GPU urgent kernel + resume.
-"""
 import argparse
 import json
 import os
@@ -25,8 +8,8 @@ import time
 
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(REPO, "part_d"))
-import torch  # noqa: E402
-from common.mpk_runner import (KernelCfg, MPKKernel, allocate_kv_cache,  # noqa: E402
+import torch
+from common.mpk_runner import (KernelCfg, MPKKernel, allocate_kv_cache,
                                check_patched_mpk, kernel_dir, load_shared)
 
 TEXT = ("Item {i}: the quick brown fox jumps over the lazy dog while the committee reviews "
@@ -71,8 +54,6 @@ def cmd_compile(a):
 
 
 class Bg:
-    """Background kernel driven on its own stream, so nothing on the default stream (the
-    urgent kernel's request reset, prompt copies) waits for it."""
 
     def __init__(self, k):
         self.k, self.s, self.ev = k, torch.cuda.Stream(), None
@@ -95,8 +76,6 @@ class Bg:
         return self.ev.query()
 
     def tokens_so_far(self):
-        # Copy to the host first: a GPU reduction would need a free SM, and while a
-        # persistent kernel holds them all it would wait for that kernel to finish.
         st, pl = self.k.step.cpu(), self.k.prompt_lengths.cpu()
         return int((st - pl).clamp(min=0).sum())
 
@@ -108,7 +87,6 @@ def check_rows(out, ref, det_rows):
 
 
 def cmd_bench(a):
-    """Background alone, back to back. Run with MPK_PARTIAL_YIELD=0 and =1 for the A/B."""
     bg_cfg = cfgs(a)[0]
     shared = load_shared(a.model, bg_cfg)
     bgk = MPKKernel(shared, bg_cfg).load(kernel_dir(a.cache, bg_cfg, a.model))
@@ -168,10 +146,8 @@ def cmd_run(a):
         stage(k, ur_rows)
         return k.run(), k.outputs()
 
-    # references -------------------------------------------------------------------------
-    bg_alone()                                                      # warm-up
-    bg.tokens_so_far()        # load these torch kernels now: lazy module loading while a
-                              # persistent kernel runs would block until it finishes
+    bg_alone()
+    bg.tokens_so_far()
     refs = [bg_alone() for _ in range(a.ref_runs)]
     ref = refs[0][1]
     det_rows = [r for r in range(bg_cfg.batch) if all(o[r] == ref[r] for _, o in refs)]
@@ -183,7 +159,7 @@ def cmd_run(a):
     print(f"background alone: {bg_ms:.0f} ms, {R['bg_alone_tok_s']:.0f} tok/s; "
           f"deterministic rows {len(det_rows)}/{bg_cfg.batch}")
     for name, k in (("urgent_full", urk), ("urgent_small", smk)):
-        urgent_alone(k)                                             # warm-up
+        urgent_alone(k)
         runs = [urgent_alone(k) for _ in range(3)]
         R[f"{name}_alone_ms"] = statistics.median(t for t, _ in runs)
         R[f"{name}_ref"] = runs[0][1]
@@ -202,7 +178,6 @@ def cmd_run(a):
         return bgk.outputs()
 
     def restore():
-        """Full task-boundary yield, then resume with every worker (clears releases)."""
         t0 = time.perf_counter()
         yielded, _ = bgk.yield_now()
         if not yielded:
@@ -212,7 +187,6 @@ def cmd_run(a):
 
     results = {"P1": [], "P2": [], "P3": [], "F": []}
     for trial in range(a.trials):
-        # P1: release and run to the end with the remaining workers -----------------------
         stage(bgk, bg_rows)
         t0 = time.perf_counter()
         bg.launch()
@@ -222,7 +196,6 @@ def cmd_run(a):
         results["P1"].append(dict(release_ms=rel_ms, total_ms=(time.perf_counter() - t0) * 1000,
                                   **check_rows(out, ref, det_rows)))
 
-        # P2: release, hold, restore -------------------------------------------------------
         stage(bgk, bg_rows)
         bg.launch()
         delay()
@@ -233,7 +206,6 @@ def cmd_run(a):
         results["P2"].append(dict(release_ms=rel_ms, restored=restored, restore_ms=restore_ms,
                                   **check_rows(out, ref, det_rows)))
 
-        # P3: release, urgent on freed SMs while the background keeps going, restore -------
         stage(bgk, bg_rows)
         bg.launch()
         delay()
@@ -257,7 +229,6 @@ def cmd_run(a):
                                   restored=restored, restore_ms=restore_ms,
                                   urgent_identical=ur_ok, **check_rows(out, ref, det_rows)))
 
-        # F: full task-boundary yield, full-GPU urgent, resume (the existing path) ----------
         stage(bgk, bg_rows)
         bg.launch()
         delay()
@@ -326,7 +297,6 @@ def main():
                    help="workers of the small urgent kernel; with its scheduler SMs it must fit "
                         "in the released SMs (40 workers + 5 scheduler SMs <= 48)")
     p.add_argument("--release", type=int, default=48, help="background workers to release (<= 48)")
-    # valid urgent worker counts (LM head split): 8 10 12 15 16 20 24 25 30 32 40 48 ...
     p.add_argument("--ref-runs", type=int, default=3)
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--seed", type=int, default=0)

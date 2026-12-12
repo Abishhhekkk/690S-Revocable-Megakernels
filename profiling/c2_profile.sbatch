@@ -1,11 +1,4 @@
 #!/bin/bash
-# C2: profile MPK decoding of Qwen3-1.7B on one A100.
-#   A. one profiled iteration per tokens-per-iteration T (MPK profiling builds
-#      stop after one iteration) -> per-task CSV via profiling/mpk_profiled_run.py
-#      (needs the c2-profiler-fix branch of ~/mirage)
-#   B. unprofiled decode timing per batch size R with MPK's run_batch_perf.py
-# Submit from the repo root:  mkdir -p logs && sbatch profiling/c2_profile.sbatch
-# Analyze:                   python profiling/analyze_c2.py results/c2-<jobid>
 #SBATCH --job-name=c2_mpk_profile
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -24,8 +17,8 @@ DEMO="$MIRAGE/demo/qwen3/demo.py"
 BATCH_PERF="$MIRAGE/tests/ci-tests/run_batch_perf.py"
 WRAPPER="$REPO/profiling/mpk_profiled_run.py"
 MODEL="${MODEL:-Qwen/Qwen3-1.7B}"
-PROFILE_TOKENS="${PROFILE_TOKENS-1 8 16}"  # set to "" to skip part A
-BATCHES="${BATCHES-1 2 4 8}"              # set to "" to skip part B
+PROFILE_TOKENS="${PROFILE_TOKENS-1 8 16}"
+BATCHES="${BATCHES-1 2 4 8}"
 SEQ_SHORT="${SEQ_SHORT:-256}"
 SEQ_LONG="${SEQ_LONG:-512}"
 OUT="$REPO/results/c2-${SLURM_JOB_ID:-local}"
@@ -42,7 +35,6 @@ git -C "$MIRAGE" diff --quiet HEAD~0 || echo "WARNING: uncommitted changes in $M
 
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
 export MAX_JOBS="${SLURM_CPUS_PER_TASK:-1}"
-# Compute nodes may have no internet: use the model already in the HF cache.
 export HF_HUB_OFFLINE=1
 
 mkdir -p "$OUT"
@@ -56,7 +48,7 @@ mirage_commit=$(git -C "$MIRAGE" rev-parse HEAD)
 gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader)
 EOF
 
-run_in() {  # $1 = run dir, rest = command; runs in its own dir (MPK writes to CWD)
+run_in() {
     local dir="$1"; shift
     mkdir -p "$dir"
     echo; echo "===== $(basename "$dir")"
@@ -65,7 +57,6 @@ run_in() {  # $1 = run dir, rest = command; runs in its own dir (MPK writes to C
     grep -E "^\[c2\]|per-token latency|total time|throughput" "$dir/stdout.txt" || true
 }
 
-# ---- A. profiled single iteration -----------------------------------------
 for T in $PROFILE_TOKENS; do
     d="$OUT/profile_T$T"
     run_in "$d" python "$WRAPPER" "$d/profile_T$T" "$DEMO" --use-mirage \
@@ -74,7 +65,6 @@ for T in $PROFILE_TOKENS; do
         --max-seq-length "$SEQ_SHORT"
 done
 
-# ---- B. unprofiled decode timing (1-token prompt, --ignore-eos) -----------
 for R in $BATCHES; do
     T=$(( R > 8 ? R : 8 ))
     for L in "$SEQ_SHORT" "$SEQ_LONG"; do

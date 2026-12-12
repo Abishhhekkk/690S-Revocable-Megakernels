@@ -1,10 +1,4 @@
 #!/bin/bash
-# Scale check of MPK yield/resume: Qwen3-8B, batch 32, 2k context, and yields
-# during chunked prefill. Each config: uninterrupted reference + task-boundary
-# yields (+ drain for comparison); outputs must be bit-identical.
-# Needs ~/mirage-a3 (mpk/setup_mpk.sh). Submit from repo root:
-#   mkdir -p logs && sbatch profiling/scale_test.sbatch
-# 64G host memory: loading Qwen3-8B (16 GB bf16) plus torch needs headroom.
 #SBATCH --job-name=a3_scale_test
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -37,9 +31,7 @@ export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
 export HF_HUB_OFFLINE=1
 mkdir -p "$OUT"
 
-# sm80 attention needs tokens/step x (q heads per kv head) <= 64:
-# 1.7B (2 per kv) -> T <= 32, 8B (4 per kv) -> T <= 16.
-one() {  # name model R T seq prompt yields gap_ms pause_ms mode
+one() {
     local name=$1 model=$2 R=$3 T=$4 L=$5 PL=$6 Y=$7 G=$8 P=$9 M=${10} d="$OUT/$1"
     local X=""; [ "$Y" -gt 0 ] && X="--random-gap"
     mkdir -p "$d"
@@ -58,20 +50,16 @@ print('  yields', d['yields_done'], '/', d['yields_requested'], ' '.join(f'{k}={
 cmp() { local ref=$1; shift; local a=(); for s in "$@"; do [ -f "$OUT/$s/$s.json" ] && a+=("$OUT/$s/$s"); done
         [ -f "$OUT/$ref/$ref.json" ] && python "$TEST" compare "$OUT/$ref/$ref" "${a[@]}" || echo "compare $ref: missing runs"; }
 
-# 1. Qwen3-8B decode
 one b8_R1        $M8  1  8 512  1  0  0  0 task
 one t8_R1        $M8  1  8 512  1  50 20 2 task
 one d8_R1        $M8  1  8 512  1  50 20 2 drain
 one b8_R8        $M8  8  8 512  1  0  0  0 task
 one t8_R8        $M8  8  8 512  1  50 20 2 task
-# 2. Qwen3-1.7B batch 32
 one b17_R32      $M17 32 32 512 1  0  0  0 task
 one t17_R32      $M17 32 32 512 1  50 20 2 task
 one d17_R32      $M17 32 32 512 1  50 20 2 drain
-# 3. Qwen3-1.7B 2k context (yields spread over the whole decode)
 one b17_L2k      $M17 1  8 2048 1  0  0  0 task
 one t17_L2k      $M17 1  8 2048 1  50 120 2 task
-# 4. yields during chunked prefill (2000-token prompt, short decode)
 one b17_pf       $M17 1  32 2048 2000 0  0 0 task
 one t17_pf       $M17 1  32 2048 2000 40 4 1 task
 one d17_pf       $M17 1  32 2048 2000 40 4 1 drain

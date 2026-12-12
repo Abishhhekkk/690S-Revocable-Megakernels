@@ -1,9 +1,3 @@
-"""Build, compile, load, run, yield and resume an MPK Qwen3 megakernel.
-
-Requires the patched MPK tree (mpk/setup_mpk.sh, default ~/mirage-a3; override with
-MIRAGE_HOME). Uses request_revocation(), wait(), checkpoint_available and resume().
-The task graph is defined in common/qwen3_graph.py.
-"""
 from __future__ import annotations
 
 import os
@@ -17,22 +11,21 @@ MIRAGE_HOME = os.path.expanduser(os.environ.get("MIRAGE_HOME", "~/mirage-a3"))
 if not os.path.isdir(os.path.join(MIRAGE_HOME, "demo", "qwen3")):
     raise RuntimeError(f"MIRAGE_HOME={MIRAGE_HOME} is not an MPK checkout. Run mpk/setup_mpk.sh "
                        f"or export MIRAGE_HOME=<path>.")
-sys.path.insert(0, os.path.join(MIRAGE_HOME, "python"))       # patched mirage first
-sys.path.insert(0, os.path.join(MIRAGE_HOME, "demo", "qwen3"))  # for models.modeling_qwen3
+sys.path.insert(0, os.path.join(MIRAGE_HOME, "python"))
+sys.path.insert(0, os.path.join(MIRAGE_HOME, "demo", "qwen3"))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-import mirage as mi  # noqa: E402
-from models.modeling_qwen3 import Qwen3ForCausalLM  # noqa: E402
-from transformers import AutoTokenizer  # noqa: E402
-from common.qwen3_graph import build_qwen3_graph  # noqa: E402
+import mirage as mi
+from models.modeling_qwen3 import Qwen3ForCausalLM
+from transformers import AutoTokenizer
+from common.qwen3_graph import build_qwen3_graph
 
 PADDED_VOCAB = 153600
-PAGE_SIZE = 4096          # as in run_batch_perf.py
+PAGE_SIZE = 4096
 GB = 1024 ** 3
 
 
 def mem(tag=""):
-    """GPU memory snapshot in GB (what PyTorch holds + what the driver says is used)."""
     torch.cuda.synchronize()
     free, total = torch.cuda.mem_get_info()
     d = dict(tag=tag, allocated_gb=torch.cuda.memory_allocated() / GB,
@@ -44,7 +37,6 @@ def mem(tag=""):
 
 
 def check_patched_mpk():
-    """True if the loaded mirage has the yield/resume API."""
     ok = all(hasattr(mi.PersistentKernel, n) for n in ("request_revocation", "resume"))
     print(f"[mpk] mirage from {os.path.dirname(mi.__file__)}  yield API: {'yes' if ok else 'NO'}  "
           f"MPK_YIELD_MODE={os.environ.get('MPK_YIELD_MODE', '(default: task-boundary)')}")
@@ -53,22 +45,19 @@ def check_patched_mpk():
 
 @dataclass
 class KernelCfg:
-    name: str                       # "background" / "urgent" / "urgent_k32" ...
-    batch: int                      # max_num_batched_requests
-    batch_tokens: int               # max_num_batched_tokens
-    max_seq: int                    # max_seq_length
-    num_workers: int = 0            # 0 -> MPK default for this GPU (96 on A100)
-    num_schedulers: int = 0         # 0 -> MPK default (48 on A100)
-    ignore_eos: bool = True         # always decode to max_seq: fixed length, fair timing
+    name: str
+    batch: int
+    batch_tokens: int
+    max_seq: int
+    num_workers: int = 0
+    num_schedulers: int = 0
+    ignore_eos: bool = True
 
     def pages(self):
-        # same rule as run_batch_perf.py
         return max(16, self.batch * -(-self.max_seq // PAGE_SIZE))
 
 
 def kernel_dir(cache, cfg: KernelCfg, model_name):
-    """Cache directory for a compiled kernel. Keyed by everything baked in at compile time,
-    so changing the model, batch, tokens, length or worker count never reuses a stale kernel."""
     tag = (f"{cfg.name}__{model_name.split('/')[-1]}_b{cfg.batch}_t{cfg.batch_tokens}"
            f"_s{cfg.max_seq}_w{cfg.num_workers}_k{cfg.num_schedulers}")
     return os.path.join(cache, tag)
@@ -76,7 +65,6 @@ def kernel_dir(cache, cfg: KernelCfg, model_name):
 
 @dataclass
 class Shared:
-    """Loaded ONCE per process and shared by every kernel in it."""
     model: object
     tokenizer: object
     lm_head_weight: torch.Tensor
@@ -86,8 +74,6 @@ class Shared:
 
 
 def load_shared(model_name="Qwen/Qwen3-1.7B", bg_cfg: KernelCfg = None) -> Shared:
-    """Load the weights once. The model object also allocates the BACKGROUND KV cache
-    (model.model.kv_cache), sized for bg_cfg."""
     torch.set_default_dtype(torch.bfloat16)
     torch.cuda.set_device(0)
     t0 = time.time()
@@ -103,7 +89,6 @@ def load_shared(model_name="Qwen/Qwen3-1.7B", bg_cfg: KernelCfg = None) -> Share
 
 
 def allocate_kv_cache(shared: Shared, cfg: KernelCfg):
-    """A NEW KV pool, separate from the background one. Same layout as Qwen3Model.__init__."""
     m = shared.model.model
     c = shared.model.config
     entry = (c.num_key_value_heads, c.head_dim)
@@ -115,7 +100,6 @@ def allocate_kv_cache(shared: Shared, cfg: KernelCfg):
 
 
 class MPKKernel:
-    """One megakernel with its own bookkeeping tensors and KV cache, sharing weights."""
 
     def __init__(self, shared: Shared, cfg: KernelCfg, kv=None):
         self.shared, self.cfg = shared, cfg
@@ -143,7 +127,6 @@ class MPKKernel:
         self.mpk = None
         self.timings = {}
 
-    # -- build ---------------------------------------------------------------------------
     def _create(self):
         a, sh = self.cfg, self.shared
         self.mpk = mi.PersistentKernel(
@@ -159,7 +142,6 @@ class MPKKernel:
                           sh.position_embeddings, self.input_tokens, self.output_tokens)
 
     def compile(self, out_dir):
-        """SLOW (minutes). Do this ahead of time; the result is saved in out_dir."""
         os.makedirs(out_dir, exist_ok=True)
         t0 = time.time()
         self._create()
@@ -168,17 +150,13 @@ class MPKKernel:
         return self
 
     def load(self, out_dir):
-        """FAST. Load a kernel compiled earlier with compile(out_dir)."""
         t0 = time.time()
         self._create()
         self.mpk.load_mpk_kernel(output_dir=out_dir)
         self.timings["load_s"] = time.time() - t0
         return self
 
-    # -- prompts / outputs ----------------------------------------------------------------
     def set_prompts(self, prompts, chat=False):
-        """Fill the prompt rows (prompts[r % len]) and reset decode progress.
-        chat=False tokenizes the raw text, as run_batch_perf.py does."""
         tok = self.shared.tokenizer
         self.tokens.zero_()
         lens = []
@@ -197,31 +175,21 @@ class MPKKernel:
         return lens
 
     def reset_requests(self):
-        """Reset MPK's request state so the next launch serves the requests again.
 
-        Offline MPK tracks served requests in next_request_id, which only
-        init_request_resources() resets (once, at load). Without this call every launch
-        after the first generates 0 tokens.
 
-        init_request_resources() runs a single-block kernel and synchronizes. It cannot be
-        scheduled while another persistent kernel occupies the SMs, so call it only while
-        the GPU is idle. Time is recorded in timings['reset_ms'].
-        """
         if self.mpk is None:
             raise RuntimeError("load() or compile() the kernel before set_prompts()")
         if not hasattr(self.mpk, "init_request_func"):
             raise RuntimeError("this MPK object has no init_request_func (use load(), not compile())")
-        torch.cuda.current_stream().synchronize()     # prompt tensors written first
+        torch.cuda.current_stream().synchronize()
         t0 = time.perf_counter()
         self.mpk.init_request_func()
         self.timings.setdefault("reset_ms", []).append((time.perf_counter() - t0) * 1000.0)
 
     def expected_tokens(self):
-        """Tokens each request should generate with ignore_eos (decode runs to max_seq)."""
         return [self.cfg.max_seq - int(p) for p in self.prompt_lengths.tolist()]
 
     def outputs(self):
-        """Generated token ids per request (prompt excluded), as python lists."""
         res = []
         for r in range(self.cfg.batch):
             pl, st = int(self.prompt_lengths[r]), int(self.step[r])
@@ -231,38 +199,29 @@ class MPKKernel:
     def text(self, r=0):
         return self.shared.tokenizer.decode(self.outputs()[r], skip_special_tokens=True)
 
-    # -- run / yield / resume ----------------------------------------------------------------
-    # MPK (patched) launches ASYNCHRONOUSLY: launch() returns while the GPU keeps decoding.
     def launch(self):
-        # Sync only the current stream: torch.cuda.synchronize() would also wait for any
-        # other persistent kernel still running.
         torch.cuda.current_stream().synchronize()
         self.mpk()
 
     def wait(self):
-        """Block until the kernel has left the GPU (finished, or yielded)."""
         self.mpk.wait()
 
     def run(self):
-        """Launch and wait for natural completion. Returns wall-clock ms."""
         t0 = time.perf_counter()
         self.launch()
         self.wait()
         return (time.perf_counter() - t0) * 1000.0
 
     def yield_now(self):
-        """Request revocation and wait until the kernel has exited.
-        Returns (yielded, ms); yielded is False if the kernel had already finished."""
         t0 = time.perf_counter()
         try:
             self.mpk.request_revocation()
             self.mpk.wait()
-        except RuntimeError:          # finished before the yield took effect
+        except RuntimeError:
             return False, (time.perf_counter() - t0) * 1000.0
         return bool(self.mpk.checkpoint_available), (time.perf_counter() - t0) * 1000.0
 
     def resume(self):
-        """Relaunch from the saved checkpoint. Returns ms for the (async) resume call."""
         t0 = time.perf_counter()
         self.mpk.resume()
         return (time.perf_counter() - t0) * 1000.0

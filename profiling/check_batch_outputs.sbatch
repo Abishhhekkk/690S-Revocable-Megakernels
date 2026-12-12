@@ -1,6 +1,4 @@
 #!/bin/bash
-# Verify MPK batched decode gives correct tokens for every request (sm80 fix).
-# Submit from the repo root:  mkdir -p logs && sbatch profiling/check_batch_outputs.sbatch
 #SBATCH --job-name=c2_batch_check
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err

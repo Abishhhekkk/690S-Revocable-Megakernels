@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Check that MPK's batched decode produces correct tokens for every request.
-
-Usage:
-    python profiling/check_batch_outputs.py ~/mirage/tests/ci-tests/run_batch_perf.py \
-        --model Qwen/Qwen3-1.7B --max-num-batched-requests 8 \
-        --max-num-batched-tokens 8 --max-seq-length 256 --ignore-eos --output-dir build
-
-run_batch_perf.py gives every request the same 1-token prompt and decodes
-greedily, so all requests must produce identical tokens. Only request 0 sat
-on KV page 0, where the sm80 PAGE_STRIDE_ROWS bug was harmless; requests 1+
-are the ones the fix affects. We also compare request 0 against Hugging Face
-greedy generation (bf16 rounding can make a long run diverge, so we report
-the length of the matching prefix).
-
-Exit code 0 if every request matches request 0, else 1.
-"""
 import os
 import runpy
 import sys
@@ -69,7 +53,6 @@ def main():
         if not same:
             print(f"        text: {tokenizer.decode(rows[r][:48])!r}")
 
-    # Hugging Face greedy reference for request 0.
     del captured["model"]
     torch.cuda.empty_cache()
     from transformers import AutoModelForCausalLM

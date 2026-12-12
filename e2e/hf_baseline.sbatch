@@ -1,8 +1,4 @@
 #!/bin/bash
-# C no-megakernel baseline on Qwen3-1.7B (same workload as partial_yield / baselines):
-# HF transformers eager and compiled (CUDA graphs), plus MPK (patched) background alone
-# on the same GPU for a same-node comparison.
-#   mkdir -p logs && sbatch e2e/hf_baseline.sbatch
 #SBATCH --job-name=c_hf_baseline
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err

@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Summarize a C2 profiling run (see profiling/c2_profile.sbatch).
-
-Usage:
-    python profiling/analyze_c2.py results/c2-<jobid>
-
-Reads
-  profile_T*/profile_T*.csv   MPK per-task CSV from one profiled iteration
-  timing_R*_L*/stdout.txt     unprofiled decode runs (MPK run_batch_perf.py output)
-Writes
-  <run>/c2_task_types.csv     per task type: count, mean/p50/p99/max duration
-  <run>/c2_summary.md         the tables below, ready for the C2 report
-
-Timestamps are MPK's 32-bit %globaltimer_lo values. Durations are already
-computed modulo 2^32 by MPK; iteration spans are unwrapped relative to the
-earliest begin, which is valid because one iteration is far below 4.3 s.
-"""
 import csv
 import re
 import statistics
@@ -22,7 +6,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-SCHED_MIN_ID = 200  # fallback: task_type_id >= 200 are scheduler events
+SCHED_MIN_ID = 200
 
 
 def pct(xs, p):
@@ -60,8 +44,6 @@ def summarize_profile(name, rows):
         out.append("_no task events recorded_\n")
         return out, []
 
-    # Wrap-aware earliest begin: offsets relative to an arbitrary event,
-    # interpreted as signed 32-bit, so a timer wrap mid-iteration is handled.
     ref = tasks[0]["begin"]
     base = ref + min(((r["begin"] - ref + 2**31) & 0xFFFFFFFF) - 2**31 for r in tasks)
     span = max(((r["end"] - base) & 0xFFFFFFFF) for r in tasks)
@@ -102,7 +84,6 @@ def summarize_profile(name, rows):
 
 
 def load_timing(stdout_path):
-    """Parse MPK run_batch_perf.py's summary block."""
     text = Path(stdout_path).read_text(errors="replace")
     def num(label):
         m = re.search(rf"{label}:\s+([\d.]+)", text)

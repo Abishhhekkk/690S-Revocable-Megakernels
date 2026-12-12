@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Tests for workload/gen.py (stdlib only):  python workload/test_gen.py"""
 import json
 import math
 import os
@@ -8,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import gen  # noqa: E402
+import gen
 
 
 def cls_cfg(arrival, **kw):
@@ -41,7 +40,6 @@ def test_bursty_is_burstier_than_poisson():
     r = run({"u": cls_cfg({"type": "bursty", "rate_on": 20, "rate_off": 0.1,
                            "mean_on_s": 1, "mean_off_s": 9})})
     ts = [x["arrival_s"] for x in r]
-    # long-run rate = (20*1 + 0.1*9) / 10 = 2.09/s
     assert 1.6 < len(r) / 1000 < 2.6, len(r)
     assert cv(ts) > 1.5, cv(ts)
 
@@ -95,7 +93,7 @@ def test_ordering_ids_priority():
     r = run({"bg": cls_cfg({"type": "batch", "count": 2}, priority=1),
              "urgent": cls_cfg({"type": "batch", "count": 1}, priority=0, deadline_ms=50)}, T=1)
     assert [x["id"] for x in r] == [0, 1, 2]
-    assert r[0]["cls"] == "urgent" and r[0]["deadline_ms"] == 50  # ties: urgent first
+    assert r[0]["cls"] == "urgent" and r[0]["deadline_ms"] == 50
 
 
 def test_trace_replay_and_roundtrip():
@@ -107,7 +105,7 @@ def test_trace_replay_and_roundtrip():
                       "2023-11-16 18:15:47.0000000,879,7\n"
                       "2023-11-16 18:17:00.0000000,10,10\n")
         r = run({"bg": {"arrival": {"type": "trace", "path": str(tr), "speedup": 2.0}}}, T=10)
-        assert [x["prompt_len"] for x in r] == [374, 879, 396], r   # sorted, 4th is past T
+        assert [x["prompt_len"] for x in r] == [374, 879, 396], r
         assert r[0]["arrival_s"] == 0.0
         assert abs(r[2]["arrival_s"] - (50.995169 - 46.68059) / 2) < 1e-3
         meta, reqs = gen.generate({"seed": 0, "duration_s": 10, "classes": {
@@ -122,7 +120,7 @@ def test_presets_load():
     for p in sorted(gen.PRESET_DIR.glob("*.json")):
         cfg = json.loads(p.read_text())
         if any(c["arrival"]["type"] == "trace" for c in cfg["classes"].values()):
-            continue  # needs the downloaded trace
+            continue
         meta, reqs = gen.generate(cfg)
         assert reqs, p.name
         assert {"urgent", "background"} <= {x["cls"] for x in reqs}, p.name

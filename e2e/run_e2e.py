@@ -1,22 +1,3 @@
-"""C: end-to-end urgent-request experiment on MPK.
-
-A background MPK kernel decodes batches back to back. Urgent requests arrive from a C3
-workload (workload/gen.py) and run on a separate pre-compiled batch-1 MPK kernel
-(part_d/common/mpk_runner.py). Policies:
-
-  preempt  yield the background at a task boundary, run the urgent request, resume
-           (run with MPK_YIELD_MODE=task)
-  drain    same, but the yield drains the queued work first (MPK_YIELD_MODE=drain)
-  wait     no preemption: urgent requests wait until the background batch finishes
-  kill     (not yet: MPK cannot discard a checkpoint and relaunch fresh; needs a small
-           MPK addition that also resets the stopped-scheduler counter)
-
-    python e2e/run_e2e.py compile --cache results/kernel_cache
-    python e2e/run_e2e.py run --policy preempt --urgent-rate 1 --duration 30 --out x.json
-
-Urgent requests take their prompt length from the workload and decode to --urgent-seq
-tokens in total (MPK ends every request at the kernel's max length).
-"""
 import argparse
 import collections
 import json
@@ -29,9 +10,9 @@ import time
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(REPO, "part_d"))
 sys.path.insert(0, os.path.join(REPO, "workload"))
-import torch  # noqa: E402
-import gen  # noqa: E402
-from common.mpk_runner import (KernelCfg, MPKKernel, allocate_kv_cache,  # noqa: E402
+import torch
+import gen
+from common.mpk_runner import (KernelCfg, MPKKernel, allocate_kv_cache,
                                check_patched_mpk, kernel_dir, load_shared)
 
 TEXT = ("Item {i}: the quick brown fox jumps over the lazy dog while the committee reviews "
@@ -50,9 +31,6 @@ def prompt_ids(tok, n, salt):
 
 
 def stage(k, rows):
-    """Write token-id prompts into the kernel's rows and reset MPK's request state.
-    Needs an idle GPU (MPK's request reset is a small kernel that cannot run next to a
-    persistent kernel)."""
     k.tokens.zero_()
     for r, ids in enumerate(rows):
         k.tokens[r, :len(ids)] = torch.tensor(ids, device="cuda")
@@ -90,7 +68,7 @@ def urgent_arrivals(a):
     if a.urgent_rate == 0:
         return cfg, []
     _, reqs = gen.generate(cfg, seed=a.seed)
-    hi = a.urgent_seq - 8                     # leave at least 8 tokens to generate
+    hi = a.urgent_seq - 8
     return cfg, [(r["arrival_s"], max(1, min(r["prompt_len"], hi)), r["id"])
                  for r in reqs if r["cls"] == "urgent"]
 
@@ -118,7 +96,6 @@ def cmd_run(a):
           f"(rate {a.urgent_rate}); background batch {a.bg_batch} x {a.bg_seq - a.bg_prompt} tokens",
           flush=True)
 
-    # warm-up and references (GPU idle)
     stage(bg, bg_rows); bg_ms = bg.run(); bg_ref = bg.outputs()
     stage(bg, bg_rows); bg_ms = bg.run()
     ur_alone = {}
@@ -131,7 +108,7 @@ def cmd_run(a):
     urgent = []
     pending = collections.deque()
     nxt = 0
-    ev = None                                  # CUDA event marking background completion
+    ev = None
 
     def bg_start():
         nonlocal ev
@@ -140,7 +117,6 @@ def cmd_run(a):
         ev = torch.cuda.Event(); ev.record()
 
     def bg_finished():
-        """Count a background batch that ran to completion."""
         nonlocal ev
         S["batches_done"] += 1
         S["tokens"] += per_batch
@@ -148,7 +124,6 @@ def cmd_run(a):
         ev = None
 
     def serve(t0):
-        """Run every pending urgent request back to back (GPU must be free)."""
         nonlocal nxt
         while True:
             now = time.perf_counter() - t0
@@ -166,8 +141,6 @@ def cmd_run(a):
                                service_ms=(t_e - t_s) * 1e3, tokens=len(ur.outputs()[0])))
 
     def stop_bg():
-        """Yield the running background. Returns True if it was stopped (checkpoint kept),
-        False if it had already finished."""
         yielded, ms = bg.yield_now()
         if yielded:
             S["yields"].append(ms)
@@ -180,7 +153,7 @@ def cmd_run(a):
     while True:
         now = time.perf_counter() - t0
         running = ev is not None
-        if running and ev.query():             # background batch finished on its own
+        if running and ev.query():
             bg.wait(); bg_finished(); running = False
         due = nxt < len(arrivals) and arrivals[nxt][0] <= now
         if now >= a.duration:
@@ -199,7 +172,7 @@ def cmd_run(a):
                 ev = torch.cuda.Event(); ev.record()
                 S["resumes"].append((time.perf_counter() - t_r) * 1e3)
             else:
-                bg_start()                     # kill: restart from scratch; else next batch
+                bg_start()
             continue
         if not running:
             if a.policy == "wait":
@@ -208,20 +181,19 @@ def cmd_run(a):
             continue
         time.sleep(a.poll_us / 1e6)
 
-    # End: requests that already arrived are still served under the same policy.
     if ev is not None:
         if a.policy == "wait" and (pending or (nxt < len(arrivals) and arrivals[nxt][0] < a.duration)):
             bg.wait(); bg_finished()
         else:
             if stop_bg():
-                S["tokens"] += gen_tokens(bg)  # partial progress of the interrupted batch
+                S["tokens"] += gen_tokens(bg)
     serve(t0)
     t_end = time.perf_counter() - t0
     arrived = [x for x in arrivals if x[0] < a.duration]
     served = [u for u in urgent if u["arrival_s"] < a.duration]
 
     lat = sorted(u["latency_ms"] for u in served)
-    pct = lambda q: lat[min(len(lat) - 1, int(q * len(lat)))] if lat else None  # noqa: E731
+    pct = lambda q: lat[min(len(lat) - 1, int(q * len(lat)))] if lat else None
     R = dict(policy=a.policy, yield_mode=mode, model=a.model, urgent_rate=a.urgent_rate,
              duration_s=a.duration, elapsed_s=t_end, config=a.config, seed=a.seed,
              bg=dict(batch=a.bg_batch, seq=a.bg_seq, prompt=a.bg_prompt, alone_ms=bg_ms,

@@ -1,9 +1,4 @@
 #!/bin/bash
-# Repro of the 8B batch-8 task-yield mismatch (scale job 2348925): baseline
-# determinism, task-boundary repeats, and drain runs at Qwen3-8B R=8 T=8.
-# Needs ~/mirage-a3 (mpk/setup_mpk.sh). Submit from repo root:
-#   mkdir -p logs && sbatch profiling/repro_8b_r8.sbatch
-# 64G host memory: loading Qwen3-8B (16 GB bf16) plus torch needs headroom.
 #SBATCH --job-name=a3_repro_8b_r8
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -36,9 +31,7 @@ export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
 export HF_HUB_OFFLINE=1
 mkdir -p "$OUT"
 
-# sm80 attention needs tokens/step x (q heads per kv head) <= 64:
-# 1.7B (2 per kv) -> T <= 32, 8B (4 per kv) -> T <= 16.
-one() {  # name model R T seq prompt yields gap_ms pause_ms mode
+one() {
     local name=$1 model=$2 R=$3 T=$4 L=$5 PL=$6 Y=$7 G=$8 P=$9 M=${10} d="$OUT/$1"
     local X=""; [ "$Y" -gt 0 ] && X="--random-gap"
     mkdir -p "$d"

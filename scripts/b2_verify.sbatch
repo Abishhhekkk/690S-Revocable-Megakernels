@@ -1,7 +1,4 @@
 #!/bin/bash
-# Verify B2/B3/B4 on an A100: A2 toy run + checker, the B2 suite, and partial-yield
-# release latency vs task length with every worker busy.
-#   mkdir -p logs && sbatch scripts/b2_verify.sbatch
 #SBATCH --job-name=b2_verify
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -41,9 +38,6 @@ echo; echo "== B2 suite"
 "$PYTHON" "$REPO/tools/run_b2_suite.py" --build "$BUILD" --repeat 3 --out "$OUT/suite" || echo "SUITE FAILED"
 fi
 
-# Partial-yield release latency vs task length. The toy queue caps chains at 63, so at most
-# 63 of 108 workers are busy: release 40 = idle workers only (mechanism floor), release 100 =
-# 55 busy workers must first finish their current task (expect ~ one task length).
 echo; echo "== release latency vs task length (63 chains x 32 layers)"
 for spec in 300000:1 1000000:3 3000000:10 10000000:40; do
     cyc=${spec%%:*}; delay=${spec##*:}

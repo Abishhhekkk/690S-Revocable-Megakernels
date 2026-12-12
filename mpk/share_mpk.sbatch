@@ -1,7 +1,4 @@
 #!/bin/bash
-# Copy our built MPK into the group share so teammates can use it without our $HOME:
-#   built core mirage, the patched tree (all mpk/patches), the conda env, Qwen3-1.7B weights.
-#   mkdir -p logs && sbatch mpk/share_mpk.sbatch
 #SBATCH --job-name=c_share_mpk
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -25,7 +22,7 @@ mkdir -p "$SHARE/hf_cache"
 
 echo "== core mirage ($SRC)"
 rsync -a "$SRC/" "$SHARE/mirage/"
-git -C "$SHARE/mirage" worktree prune          # drop entries for our private worktrees
+git -C "$SHARE/mirage" worktree prune
 
 echo "== patched tree"
 git -C "$SHARE/mirage" worktree add -q --detach "$SHARE/mirage-a3" "$MPK_BASE"
@@ -42,7 +39,6 @@ ln -s "$SHARE/mirage/deps/json/include"    "$SHARE/mirage-a3/deps/json/include"
 
 echo "== conda env clone"
 conda create -q -y --offline -p "$SHARE/envs/mirage" --clone "$ENV_SRC"
-# the editable install pointed at our private checkout; point it at the shared patched tree
 for f in "$SHARE"/envs/mirage/lib/python3.11/site-packages/__editable__.mirage_project-*.pth; do
     echo "$SHARE/mirage-a3/python" > "$f"
 done

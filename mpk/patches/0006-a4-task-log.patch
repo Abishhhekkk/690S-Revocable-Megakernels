@@ -1,5 +1,5 @@
 diff --git a/include/mirage/persistent_kernel/persistent_kernel.cuh b/include/mirage/persistent_kernel/persistent_kernel.cuh
-index d885274e..1fcb41b3 100644
+index 35a70467..1e266335 100644
 --- a/include/mirage/persistent_kernel/persistent_kernel.cuh
 +++ b/include/mirage/persistent_kernel/persistent_kernel.cuh
 @@ -41,6 +41,7 @@
@@ -10,12 +10,10 @@ index d885274e..1fcb41b3 100644
  #include <mutex>
  #include <thread>
  #include <unistd.h>
-@@ -1310,6 +1311,20 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+@@ -1302,6 +1303,18 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
      }
  #endif
  
-+    // A4 task log: record before triggering the event, so a dependent task
-+    // can never appear earlier in the log than the task it depends on.
 +    if (threadIdx.x == 0 && config.task_execution_log != nullptr) {
 +      unsigned long long log_pos =
 +          atomicAdd(&config.task_execution_log_control->count, 1ULL);
@@ -31,9 +29,9 @@ index d885274e..1fcb41b3 100644
      // Trigger event
      if (threadIdx.x == 0) {
        EventId event_id = task_desc->trigger_event;
-@@ -2199,6 +2214,10 @@ extern "C" void
+@@ -2177,6 +2190,10 @@ extern "C" void
+   // Initialize worker queue last task id
    // Each worker now maintains a local and a remote worker queue
-   // Allocate persistent revocation control state.
    global_runtime_config.resume_mode = 0;
 +  global_runtime_config.task_execution_log = nullptr;
 +  global_runtime_config.task_execution_log_control = nullptr;
@@ -42,22 +40,18 @@ index d885274e..1fcb41b3 100644
    {
      char const *mode = std::getenv("MPK_YIELD_MODE");
      global_runtime_config.yield_mode =
-@@ -2445,6 +2464,9 @@ static cudaError_t launch_persistent_kernel_impl(cudaStream_t default_stream,
+@@ -2422,6 +2439,7 @@ static cudaError_t launch_persistent_kernel_impl(cudaStream_t default_stream,
    // cudaGetDevice(&device);
    // int sm_count;
    // cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
-+  // The config is passed by value, so this launch's log entries carry the
-+  // new id (fresh launches and resumes alike).
 +  ++global_runtime_config.launch_id;
-   // Every launch, fresh or resumed, starts with all workers; a released
-   // worker rejoins on resume (it restores from its own checkpoint).
    if (global_runtime_config.worker_release != nullptr) {
-@@ -2726,6 +2748,88 @@ extern "C" cudaError_t wait_persistent_kernel() {
+     cudaError_t release_err =
+         cudaMemsetAsync(global_runtime_config.worker_release,
+@@ -2697,6 +2715,84 @@ extern "C" cudaError_t wait_persistent_kernel() {
    return err;
  }
  
-+// A4 task log. Enable once while the kernel is stopped; entries accumulate
-+// across launches and resumes until collected.
 +extern "C" cudaError_t
 +    enable_persistent_kernel_task_logging(unsigned long long capacity) {
 +  std::lock_guard<std::mutex> lock(revocation_mutex);
@@ -90,8 +84,6 @@ index d885274e..1fcb41b3 100644
 +  return cudaSuccess;
 +}
 +
-+// Copies the log out (records are 16-byte entries) and clears it. Caller
-+// frees *records with delete[].
 +extern "C" cudaError_t
 +    collect_persistent_kernel_task_log(unsigned char **records,
 +                                       unsigned long long *total_count,
@@ -138,10 +130,10 @@ index d885274e..1fcb41b3 100644
 +  return cudaSuccess;
 +}
 +
- // Partial yield: ask the given workers to leave once their queues drain.
- // The scheduler that owns each worker fences it; a scheduler never gives up
- // its last worker, so such a request stays REQUESTED.
-@@ -2781,6 +2885,11 @@ extern "C" bool persistent_kernel_checkpoint_available() {
+ extern "C" cudaError_t request_worker_release(int const *worker_ids, int n) {
+   std::lock_guard<std::mutex> lock(revocation_mutex);
+   if (!persistent_kernel_running || revocation_requested ||
+@@ -2748,6 +2844,11 @@ extern "C" bool persistent_kernel_checkpoint_available() {
  }
  
  extern "C" void finalize_persistent_kernel() {
@@ -154,16 +146,13 @@ index d885274e..1fcb41b3 100644
    global_runtime_config.scheduler_checkpoints = nullptr;
    gpu_free(global_runtime_config.scheduler_worker_queue_cursors);
 diff --git a/include/mirage/persistent_kernel/runtime_header.h b/include/mirage/persistent_kernel/runtime_header.h
-index f48bb01c..abffd277 100644
+index 26613207..9c0d2e1c 100644
 --- a/include/mirage/persistent_kernel/runtime_header.h
 +++ b/include/mirage/persistent_kernel/runtime_header.h
-@@ -455,6 +455,19 @@ struct WorkerCheckpoint {
+@@ -452,6 +452,16 @@ struct WorkerCheckpoint {
    int acknowledged;
  };
  
-+// Per-task execution log (A4): one entry per completed task, written before
-+// the task triggers its event, so log order is a valid completion order.
-+// task_id is the full TaskId: iteration << 32 | position in all_tasks.
 +struct TaskExecutionLogEntry {
 +  unsigned long long launch_id;
 +  unsigned long long task_id;
@@ -177,19 +166,19 @@ index f48bb01c..abffd277 100644
  struct RuntimeConfig {
    RevocationControl *revocation_control;
    SchedulerCheckpoint *scheduler_checkpoints;
-@@ -465,6 +478,10 @@ struct RuntimeConfig {
+@@ -462,6 +472,10 @@ struct RuntimeConfig {
    unsigned long long *scheduler_worker_queue_cursors;
    int resume_mode;
-   int yield_mode; // 1 = stop workers at the next task boundary, 0 = drain queues
-+  TaskExecutionLogEntry *task_execution_log; // null unless logging is enabled
+   int yield_mode;
++  TaskExecutionLogEntry *task_execution_log;
 +  TaskExecutionLogControl *task_execution_log_control;
 +  unsigned long long task_execution_log_capacity;
-+  unsigned long long launch_id; // bumped by the host on every launch/resume
++  unsigned long long launch_id;
  
    int num_workers, num_local_schedulers, num_remote_schedulers, num_graphs;
    int num_gpus, my_gpu_id;
 diff --git a/python/mirage/mpk/persistent_kernel.py b/python/mirage/mpk/persistent_kernel.py
-index 384bd956..4b8aaf44 100644
+index b5d82246..2fa48e30 100644
 --- a/python/mirage/mpk/persistent_kernel.py
 +++ b/python/mirage/mpk/persistent_kernel.py
 @@ -201,6 +201,39 @@ static PyObject *request_worker_release_func(PyObject *self, PyObject *args) {
@@ -241,7 +230,7 @@ index 384bd956..4b8aaf44 100644
    {"checkpoint_available_func", checkpoint_available_func, METH_NOARGS, "check for a resumable checkpoint"},
    {"finalize_func", finalize_func, METH_VARARGS, "finalize persistent kernel"},
    {"load_i32_acquire", load_i32_acquire, METH_VARARGS, "acquire-load int32"},
-@@ -3483,6 +3518,8 @@ class PersistentKernel:
+@@ -3477,6 +3512,8 @@ class PersistentKernel:
          self.request_revocation_func = getattr(mod, "request_revocation_func")
          self.request_worker_release_func = getattr(mod, "request_worker_release_func", None)
          self.worker_release_states_func = getattr(mod, "worker_release_states_func", None)
@@ -250,7 +239,7 @@ index 384bd956..4b8aaf44 100644
          self.finalize_func = getattr(mod, "finalize_func")
          self.load_i32_acquire = getattr(mod, "load_i32_acquire")
          self.store_i32_release = getattr(mod, "store_i32_release")
-@@ -3622,6 +3659,8 @@ class PersistentKernel:
+@@ -3616,6 +3653,8 @@ class PersistentKernel:
          self.request_revocation_func = getattr(mod, "request_revocation_func")
          self.request_worker_release_func = getattr(mod, "request_worker_release_func", None)
          self.worker_release_states_func = getattr(mod, "worker_release_states_func", None)
@@ -259,25 +248,18 @@ index 384bd956..4b8aaf44 100644
          self.finalize_func = getattr(mod, "finalize_func")
          self.load_i32_acquire = getattr(mod, "load_i32_acquire")
          self.store_i32_release = getattr(mod, "store_i32_release")
-@@ -3785,6 +3824,39 @@ class PersistentKernel:
+@@ -3767,6 +3806,31 @@ class PersistentKernel:
                  raise RuntimeError(f"partial yield timed out; not released: {stuck[:8]}")
              time.sleep(poll_s)
  
 +    def enable_task_logging(self, capacity: int) -> None:
-+        """A4: log every completed task as (launch_id, task_id). Call before launch().
 +
-+        Entries accumulate across launches and resumes until collect_task_log().
-+        """
 +        if self.enable_task_logging_func is None:
 +            raise RuntimeError("this kernel was built without task logging")
 +        self.enable_task_logging_func(int(capacity))
 +
 +    def collect_task_log(self):
-+        """Return and clear the log; call when the kernel is stopped.
 +
-+        records: list of (launch_id, task_id) in completion order, where
-+        task_id = iteration << 32 | position in the task graph.
-+        """
 +        import struct
 +
 +        raw, total_count, overflow = self.collect_task_log_func()
@@ -285,7 +267,6 @@ index 384bd956..4b8aaf44 100644
 +        return {"records": records, "total_count": total_count, "overflow": bool(overflow)}
 +
 +    def write_task_log(self, path) -> dict:
-+        """collect_task_log() and append rows to a CSV (launch_id, task_id)."""
 +        import csv
 +
 +        result = self.collect_task_log()
@@ -297,5 +278,5 @@ index 384bd956..4b8aaf44 100644
 +        return {"total_count": result["total_count"], "overflow": result["overflow"]}
 +
      def wait(self) -> None:
-         """Wait until the kernel has drained after revocation or completed normally."""
          requested = self._revocation_requested
+         self.wait_func()

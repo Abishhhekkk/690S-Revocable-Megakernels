@@ -1,7 +1,4 @@
 #!/bin/bash
-# Urgent-output leak diagnosis (d1_urgent/diagnose_t4b.py), ~5 min. Needs compiled kernels.
-# Submit from part_d/:  sbatch env/job_diag.sbatch
-# Environment: conda env "mirage", CUDA 12.8, patched MPK at $MPK_A3 (default ~/mirage-a3).
 #SBATCH --job-name=d1-diag
 #SBATCH --partition=gpu-highvram,gpu-preempt-highvram
 #SBATCH --gpus=1
@@ -26,7 +23,7 @@ eval "$(conda shell.bash hook)"
 conda activate mirage
 export MIRAGE_HOME="$MPK_A3"
 export PYTHONPATH="$MPK_A3/python"
-export HF_HUB_OFFLINE=1          # model must already be in the HF cache
+export HF_HUB_OFFLINE=1
 export PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
 mkdir -p results "$CACHE"

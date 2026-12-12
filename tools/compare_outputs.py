@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""Bit-for-bit output comparison (Part B1).
-
-Step 1 (do this BEFORE any yield testing): dump the output of an uninterrupted
-decode twice and compare run1 vs run2 with this script. If they differ, the
-decode is not deterministic and exact comparison is meaningless until you add a
-deterministic mode (fixed reduction order, no atomic-order-dependent
-accumulation) or agree on a tolerance.
-
-Step 2: compare the yielded/resumed run against the uninterrupted reference.
-
-Usage:
-    python3 compare_outputs.py a.bin b.bin
-    python3 compare_outputs.py a.bin b.bin --dtype float32 --atol 1e-5   # only if you must
-Exit code 0 = identical, 1 = different.
-"""
 import argparse
 import sys
 

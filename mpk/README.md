@@ -1,17 +1,23 @@
 # MPK changes
 
-Our changes to [MPK](https://github.com/mirage-project/mirage), kept as patches in `patches/` against upstream commit `ed771bda` (branch `mpk`), applied in order.
+Our changes to [MPK](https://github.com/mirage-project/mirage), kept as patches against upstream commit `ed771bda` and applied in order:
+
+1. yield and resume
+2. sm80 paged-attention fix
+3. profiler fix
+4. task-boundary yield
+5. partial yield
+6. per-task execution log
 
 ## Setup
 
+You need a built checkout of upstream mirage at `~/mirage` (`pip install -e .` in the `mirage` conda env). Building it is heavy, so run that in a job. Then:
+
 ```bash
-mpk/setup_mpk.sh            # -> ~/mirage-a3, reusing the built ~/mirage
-export PYTHONPATH=~/mirage-a3/python
+mpk/setup_mpk.sh                    # patched tree at ~/mirage-a3, reuses the build
+export PYTHONPATH=~/mirage-a3/python MIRAGE_HOME=~/mirage-a3
 ```
 
-`~/mirage` must be a built checkout of upstream mirage (`pip install -e .` in the `mirage` conda env). Building it is a heavy source build, so do that in a job, not on a login node.
+The patches only touch headers and Python, so nothing needs rebuilding.
 
-## Tests
-
-- `profiling/a3_yield_test.sbatch`: yield/resume during decode on an A100. Outputs must be bit-identical to an uninterrupted run. Results are in [profiling/A3_RESULTS.md](../profiling/A3_RESULTS.md).
-- `tests/python/test_llm_engine_yield.py` (in the patched tree): CPU-only tests of the engine's yield/resume control flow.
+A ready-to-use copy with the conda env and Qwen3-1.7B weights is at `/work/pi_arunaj_umass_edu/abhijit/mpk` (see its README.txt). `mpk/share_mpk.sbatch` creates it.

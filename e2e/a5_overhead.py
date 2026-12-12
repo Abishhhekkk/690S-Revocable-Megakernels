@@ -1,14 +1,3 @@
-"""A5 performance measurements on MPK: yield latency, resume call, and the end-to-end cost of
-each yield + resume cycle (relaunch + lost work), with repetitions.
-
-For N in --yields-list, run the same decode with N yields spread over the run and no pause,
---reps times, in shuffled order. Cost per cycle = slope of total time vs N (least squares
-over all runs, with its standard error). Every run's output is compared with a no-yield
-reference on rows that are deterministic. MPK_YIELD_MODE (task | drain) is read at init.
-
-    python e2e/a5_overhead.py compile --model Qwen/Qwen3-8B --batch 1 --cache results/kernel_cache_a4
-    MPK_YIELD_MODE=task python e2e/a5_overhead.py run --cache results/kernel_cache_a4 --csv a5.csv
-"""
 import argparse
 import csv
 import json
@@ -19,7 +8,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from partial_yield import (REPO, KernelCfg, MPKKernel, check_patched_mpk,  # noqa: E402
+from partial_yield import (REPO, KernelCfg, MPKKernel, check_patched_mpk,
                            kernel_dir, load_shared, prompt_ids, stage)
 
 
@@ -33,7 +22,6 @@ def pct(xs, q):
 
 
 def fit(points):
-    """Least-squares slope/intercept of (x, y) and the slope's standard error."""
     n = len(points)
     mx = sum(x for x, _ in points) / n
     my = sum(y for _, y in points) / n
@@ -72,7 +60,7 @@ def cmd_run(a):
         stage(k, rows)
         return k.run(), k.outputs()
 
-    plain()                                                         # warm-up
+    plain()
     refs = [plain() for _ in range(3)]
     ref = refs[0][1]
     det_rows = [r for r in range(cfg.batch) if all(o[r] == ref[r] for _, o in refs)]

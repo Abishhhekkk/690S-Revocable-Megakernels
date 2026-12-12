@@ -1,4 +1,3 @@
-
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,9 +15,6 @@
 
 #define NUM_TASKS 6
 
-// =============================================================
-// CUDA ERROR CHECKING
-// =============================================================
 
 #define CUDA_CHECK(call)                                      \
     do {                                                      \
@@ -34,18 +30,10 @@
         }                                                     \
     } while (0)
 
-// =============================================================
-// HOST-SIDE YIELD REQUEST
-// =============================================================
 
-// The control block lives in device memory: the A100 has no host-native
-// atomics, so system-scope atomics on mapped host memory are not safe. The
-// host sets the flag with an async copy on a non-blocking stream, which runs
-// while the persistent kernel occupies the legacy default stream.
 void host_request_yield(SchedulerControl* device_control,
                         cudaStream_t control_stream) {
 
-    // Give GPU workers time to begin execution.
     std::this_thread::sleep_for(
         std::chrono::milliseconds(100)
     );
@@ -59,15 +47,9 @@ void host_request_yield(SchedulerControl* device_control,
     printf("\nHOST: Yield requested!\n");
 }
 
-// =============================================================
-// MAIN
-// =============================================================
 
 int main() {
 
-    // =========================================================
-    // 1. DEVICE CONFIGURATION
-    // =========================================================
 
     int device = 0;
 
@@ -88,16 +70,6 @@ int main() {
 
     printf("SM count: %d\n", num_sms);
 
-    // =========================================================
-    // 2. CHECK REQUIRED HOST-GPU CAPABILITIES
-    // =========================================================
-
-    // (The control block is in device memory, so host-native atomics are
-    // not required; see host_request_yield.)
-
-    // =========================================================
-    // 3. CHECK COOPERATIVE LAUNCH SUPPORT
-    // =========================================================
 
     int cooperative_supported = 0;
 
@@ -117,27 +89,21 @@ int main() {
 
     printf("Cooperative launch: Supported\n");
 
-    // =========================================================
-    // 4. DEFINE TASK DEPENDENCY GRAPH
-    // =========================================================
 
     Task host_tasks[NUM_TASKS] = {};
 
-    // Task 0 -> Task 2
     host_tasks[0].id = 0;
     host_tasks[0].remaining_dependencies = 0;
     host_tasks[0].duration = 100000000;
     host_tasks[0].dependent_count = 1;
     host_tasks[0].dependents[0] = 2;
 
-    // Task 1 -> Task 2
     host_tasks[1].id = 1;
     host_tasks[1].remaining_dependencies = 0;
     host_tasks[1].duration = 100000000;
     host_tasks[1].dependent_count = 1;
     host_tasks[1].dependents[0] = 2;
 
-    // Task 2 -> Tasks 3 and 4
     host_tasks[2].id = 2;
     host_tasks[2].remaining_dependencies = 2;
     host_tasks[2].duration = 100000000;
@@ -145,32 +111,26 @@ int main() {
     host_tasks[2].dependents[0] = 3;
     host_tasks[2].dependents[1] = 4;
 
-    // Task 3 -> Task 5
     host_tasks[3].id = 3;
     host_tasks[3].remaining_dependencies = 1;
     host_tasks[3].duration = 100000000;
     host_tasks[3].dependent_count = 1;
     host_tasks[3].dependents[0] = 5;
 
-    // Task 4 -> Task 5
     host_tasks[4].id = 4;
     host_tasks[4].remaining_dependencies = 1;
     host_tasks[4].duration = 100000000;
     host_tasks[4].dependent_count = 1;
     host_tasks[4].dependents[0] = 5;
 
-    // Task 5: Final task
     host_tasks[5].id = 5;
     host_tasks[5].remaining_dependencies = 2;
     host_tasks[5].duration = 100000000;
     host_tasks[5].dependent_count = 0;
 
-    // =========================================================
-    // 5. ALLOCATE DEVICE CONTROL MEMORY (+ host mirror)
-    // =========================================================
 
     SchedulerControl host_mirror{};
-    SchedulerControl* host_control = &host_mirror;   // read back after syncs
+    SchedulerControl* host_control = &host_mirror;
     SchedulerControl* device_control = nullptr;
     cudaStream_t control_stream = nullptr;
 
@@ -190,9 +150,6 @@ int main() {
 
     printf("\nA2: Device scheduler control memory allocated.\n");
 
-    // =========================================================
-    // 6. GPU MEMORY ALLOCATION
-    // =========================================================
 
     Task* device_tasks = nullptr;
     TaskQueue* device_queue = nullptr;
@@ -221,7 +178,6 @@ int main() {
     ));
 
 #ifdef ENABLE_TASK_LOG
-    // ---- Part B1: per-task record log (see include/task_record.cuh) ----
     const uint32_t LOG_CAPACITY = 4096;
     TaskRecord* device_records = nullptr;
     TaskLog* device_log = nullptr;
@@ -232,17 +188,14 @@ int main() {
 
     TaskLog init_log = {};
     init_log.capacity  = LOG_CAPACITY;
-    init_log.launch_id = 0;   // main kernel; bumped before the resume launch
-    init_log.step      = 0;   // toy kernel has a single step
+    init_log.launch_id = 0;
+    init_log.step      = 0;
     init_log.records   = device_records;
     CUDA_CHECK(cudaMemcpy(device_log, &init_log, sizeof(TaskLog),
                           cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpyToSymbol(g_task_log, &device_log, sizeof(TaskLog*)));
 #endif
 
-    // =========================================================
-    // 7. INITIALIZE SCHEDULER
-    // =========================================================
 
     printf("\nLaunching scheduler initialization...\n");
 
@@ -258,9 +211,6 @@ int main() {
 
     printf("Scheduler initialization successful.\n");
 
-    // =========================================================
-    // 8. CONFIGURE SHARED MEMORY
-    // =========================================================
 
     size_t dynamic_smem_bytes =
         prop.sharedMemPerMultiprocessor / 2 + 1;
@@ -297,9 +247,6 @@ int main() {
         static_cast<int>(dynamic_smem_bytes)
     ));
 
-    // =========================================================
-    // 9. VERIFY OCCUPANCY
-    // =========================================================
 
     int active_blocks_per_sm = 0;
 
@@ -332,9 +279,6 @@ int main() {
         return EXIT_FAILURE;
     }
 
-    // =========================================================
-    // 10. INITIALIZE A2 WORKER COORDINATION
-    // =========================================================
 
     host_control->total_workers = num_sms;
     host_control->yielded_workers = 0;
@@ -346,9 +290,6 @@ int main() {
 
     printf("\nA2: Worker coordination initialized.\n");
 
-    // =========================================================
-    // 11. PREPARE COOPERATIVE KERNEL ARGUMENTS
-    // =========================================================
 
     int num_tasks = NUM_TASKS;
 
@@ -363,9 +304,6 @@ int main() {
     printf("\nLaunching %d persistent GPU workers...\n",
            num_sms);
 
-    // =========================================================
-    // 12. FIRST SCHEDULER LAUNCH
-    // =========================================================
 
     CUDA_CHECK(cudaLaunchCooperativeKernel(
         (void*)persistent_scheduler,
@@ -380,9 +318,6 @@ int main() {
 
     printf("GPU scheduler launched.\n");
 
-    // =========================================================
-    // 13. HOST REQUESTS YIELD
-    // =========================================================
 
     std::thread yield_thread(
         host_request_yield,
@@ -399,9 +334,6 @@ int main() {
     CUDA_CHECK(cudaMemcpy(host_control, device_control,
                           sizeof(SchedulerControl), cudaMemcpyDeviceToHost));
 
-    // =========================================================
-    // 14. CHECK YIELD RESULT
-    // =========================================================
 
     int final_status =
         get_scheduler_status(host_control);
@@ -439,9 +371,6 @@ int main() {
 
     printf("\nSUCCESS: All workers yielded.\n");
 
-    // =========================================================
-    // 15. PREPARE SCHEDULER FOR RESUME
-    // =========================================================
 
     printf("\n========== PREPARING RESUME ==========\n");
 
@@ -456,15 +385,12 @@ int main() {
 
     printf("Scheduler resume preparation complete.\n");
 
-    // =========================================================
-    // 16. SECOND SCHEDULER LAUNCH
-    // =========================================================
 
     printf("\n========== RESUMING SCHEDULER ==========\n");
 
 #ifdef ENABLE_TASK_LOG
     {
-        uint32_t resume_launch_id = 1;   // records from the relaunch
+        uint32_t resume_launch_id = 1;
         CUDA_CHECK(cudaMemcpy(&device_log->launch_id, &resume_launch_id,
                               sizeof(uint32_t), cudaMemcpyHostToDevice));
     }
@@ -487,9 +413,6 @@ int main() {
 
     printf("Resumed scheduler terminated.\n");
 
-    // =========================================================
-    // 17. RETRIEVE FINAL SCHEDULER STATUS
-    // =========================================================
 
     CUDA_CHECK(cudaMemcpy(host_control, device_control,
                           sizeof(SchedulerControl), cudaMemcpyDeviceToHost));
@@ -503,9 +426,6 @@ int main() {
     printf("Resume generation: %d\n",
            host_control->resume_generation);
 
-    // =========================================================
-    // 18. RETRIEVE TASK RESULTS
-    // =========================================================
 
     int completed = 0;
 
@@ -564,9 +484,6 @@ int main() {
     printf("\nCompleted tasks: %d/%d\n",
            completed, NUM_TASKS);
 
-    // =========================================================
-    // 19. FINAL VALIDATION
-    // =========================================================
 
     bool success =
         final_status == SCHEDULER_COMPLETED &&
@@ -590,7 +507,6 @@ int main() {
 
 #ifdef ENABLE_TASK_LOG
     {
-        // Dump records + task graph for tools/checker.py.
         TaskLog final_log;
         CUDA_CHECK(cudaMemcpy(&final_log, device_log, sizeof(TaskLog),
                               cudaMemcpyDeviceToHost));
@@ -615,7 +531,6 @@ int main() {
             fclose(fb);
         }
 
-        // dependencies are the inverse of the `dependents` lists
         std::vector<std::vector<int>> deps(NUM_TASKS);
         for (int i = 0; i < NUM_TASKS; i++) {
             for (int j = 0; j < host_tasks[i].dependent_count; j++) {
@@ -643,9 +558,6 @@ int main() {
     }
 #endif
 
-    // =========================================================
-    // 20. CLEANUP
-    // =========================================================
 
     CUDA_CHECK(cudaFree(device_tasks));
     CUDA_CHECK(cudaFree(device_queue));

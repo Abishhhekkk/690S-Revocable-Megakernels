@@ -1,91 +1,66 @@
-# Revocable Megakernels: Cooperative GPU Scheduling for Predictable LLM Serving
+# Revocable Megakernels
 
-## Overview
+An MPK megakernel holds every SM on the GPU until its batch finishes, so an urgent request has to wait behind it. CUDA stream priorities don't help because they can't interrupt a running kernel. We added yield and resume to MPK: on request the megakernel stops at a task boundary, saves its scheduler state on the GPU, exits, and later relaunches and continues from where it stopped. Partial yield goes further and frees only some SMs, so the background batch keeps running on the rest while the urgent request runs.
 
-Modern Large Language Model (LLM) inference systems use GPU megakernels to improve execution efficiency by fusing multiple operations into persistent GPU kernels. These megakernels execute graphs of tiled tasks using an in-kernel scheduler, reducing kernel-launch overhead and improving inference performance.
+## Results (A100 80GB)
 
-However, efficient execution does not necessarily guarantee responsiveness when multiple workloads with different priorities share a GPU. Once a megakernel is executing, an urgent request may have to wait for the ongoing background workload to finish. CUDA stream priorities cannot interrupt kernels that are already executing.
+Overhead (Qwen3-1.7B batch 8 and Qwen3-8B batch 1, 30 runs each, up to 100 yields per run):
 
-This project investigates **Revocable Megakernels**, a cooperative GPU scheduling mechanism that allows an executing megakernel to safely yield GPU resources to urgent workloads and resume execution afterward.
+- One yield plus resume costs 0.14 ms on 1.7B and 0.19 ms on 8B, so 100 yields add under 1% to a run.
+- A yield takes about 0.07 ms at the median and under 1 ms at worst.
+- Output is identical to a run with no yields.
 
-## Motivation
+Urgent request arriving during an 8B background batch:
 
-Traditional GPU kernel execution provides limited opportunities for a runtime to switch between workloads, particularly when multiple operations have been fused into a persistent megakernel.
+| policy | urgent latency | background tok/s |
+|---|---|---|
+| urgent alone on the GPU | 638 ms | - |
+| stream priority (stock MPK) | 9381 ms | 616 (urgent waits for the batch to finish) |
+| static SM split | 1217 ms | 380 |
+| full yield | 639 ms | 0 while urgent runs |
+| partial yield | 1181 ms | 359 while urgent runs |
 
-This creates a scheduling challenge for LLM serving systems that must handle both interactive, latency-sensitive requests and background inference workloads.
+On 1.7B, MPK decodes at about 1730 tok/s, compared with 865 tok/s for Hugging Face with torch.compile.
 
-The central motivation of this research is to investigate whether task-aware yielding within a megakernel can reduce scheduling delays while retaining the performance benefits of kernel fusion.
+Repeated-yield robustness: 140 random yields over 3 runs, about 5.7M tasks per run. The task log showed no lost or duplicated tasks, and the output matched the run with no yields.
 
-## Proposed Approach
+Known issue: in drain mode (`MPK_YIELD_MODE=drain`), 100 back-to-back yields can hang. Task mode, which is the default, does not have this problem.
 
-The proposed mechanism introduces cooperative yielding into megakernel execution.
-
-When an urgent workload arrives, the runtime requests the background megakernel to yield. The scheduler stops dispatching new background tasks, while active workers finish their current tasks and drain asynchronous operations.
-
-Before exiting, the megakernel preserves its execution state in device memory, including:
-
-- Task queue state.
-- Dependency counters.
-- Intermediate computation results.
-- Graph execution progress.
-
-Once the GPU becomes available, the runtime can relaunch the megakernel and resume execution from its saved state rather than restarting the entire workload.
-
-## Research Challenges
-
-This project focuses on three primary research questions:
-
-1. **Safe stopping points:** How can a megakernel yield without losing completed work, duplicating tasks, or violating task dependencies?
-2. **Yield and resume overhead:** What is the performance cost of saving execution state, releasing GPU resources, and relaunching the megakernel?
-3. **Latency-aware scheduling:** Can selecting yielding points based on latency requirements provide better performance than using fixed execution boundaries?
-
-## Evaluation
-
-The proposed approach will be extended from the MPK runtime and evaluated on an NVIDIA A100 GPU, initially using Qwen3-1.7B and subsequently validating on Qwen3-8B.
-
-The evaluation will consider workloads with varying request arrival patterns, context lengths, and batch sizes.
-
-Key performance metrics include:
-
-- **P99 first-token latency:** Measures responsiveness when a request arrives.
-- **P99 inter-token latency:** Measures consistency during token generation.
-- **Background throughput:** Measures tokens generated by background workloads.
-- **Yield-response time:** Measures how quickly the megakernel releases GPU resources after a yield request.
-- **Goodput:** Measures the number of requests per second that meet their latency targets.
-
-The proposed mechanism will be compared against existing approaches, including MPK, vLLM with CUDA Graphs, CUDA priority streams, fixed execution quanta, and operator- or layer-level yielding.
-
-## Expected Contribution
-
-The expected outcome is a cooperative revocation mechanism for megakernels that enables GPU workloads to yield and resume while preserving task-graph execution state.
-
-The research aims to characterize the trade-off between scheduling responsiveness and background throughput, and determine when task-aware yielding can improve predictable LLM serving under competing workloads.
-
-## Repository layout
+## Layout
 
 | path | what |
 |---|---|
-| `include/`, `src/`, `tests/` | Toy persistent megakernel: cooperative scheduler, ring-buffer queue and watchdog (A1), yield/resume (A2), per-task log (B1) |
-| `tools/` | Independent correctness checker and tests (B1) |
-| `mpk/` | Our MPK changes as patches against upstream: A3 yield/resume, task-boundary yield, A100 fixes. `mpk/setup_mpk.sh` builds the patched tree |
-| `profiling/` | C2 MPK profiling report, A3 yield/resume tests and results on A100 |
-| `workload/` | C3 workload generator (urgent and background classes; Poisson, bursty, trace arrivals) |
-| `scripts/` | SLURM test scripts |
+| `include/`, `src/`, `tests/` | toy persistent megakernel used to prototype the scheduler, ring-buffer queue, watchdog and yield/resume |
+| `tools/` | correctness checker for per-task logs |
+| `mpk/` | our MPK changes as patches on upstream `ed771bda`, plus setup scripts |
+| `e2e/` | end-to-end tests on real models: partial yield, baselines, A4 task log, A5 overhead, 8B scale |
+| `profiling/` | MPK profiling (C2) and the first yield/resume tests (A3) |
+| `workload/` | request schedule generator |
+| `part_d/` | precompiled urgent-request path (D1) |
+| `scripts/` | toy megakernel and checker jobs |
 
-## How to test (Unity, A100)
+## Running on Unity
+
+Build the patched MPK once (see `mpk/README.md`). Then submit jobs from the repo root. Results go to `results/` and logs to `logs/`.
 
 ```bash
 mkdir -p logs
-sbatch scripts/test_a100.sbatch              # toy megakernel with yield/resume + B1 checker
-mpk/setup_mpk.sh                             # patched MPK at ~/mirage-a3
-sbatch profiling/a3_yield_test.sbatch        # MPK yield/resume, bit-exact output check
-python workload/test_gen.py                  # workload generator tests (CPU)
+sbatch e2e/partial_yield.sbatch    # urgent latency under partial and full yield
+sbatch e2e/baselines.sbatch        # stream priority and static split
+sbatch e2e/a4_task_log.sbatch      # repeated yields, checked with the task log
+sbatch e2e/a5_overhead.sbatch      # yield latency and cost per yield
+sbatch e2e/scale8b.sbatch          # everything above on Qwen3-8B
+sbatch e2e/hf_baseline.sbatch      # Hugging Face baseline
+sbatch scripts/test_a100.sbatch    # toy megakernel and checker
+python workload/test_gen.py        # CPU only
 ```
+
+Set `MPK_YIELD_MODE=task` (the default) or `drain`, and set `MPK_PARTIAL_YIELD=0` to turn partial yield off.
 
 ## References
 
-- Cheng et al., *MPK: A Compiler and Runtime for Mega-Kernelizing Tensor Programs*, OSDI 2026.
-- Qiao et al., *ConServe: Fine-Grained GPU Harvesting for LLM Online and Offline Co-Serving*, 2024.
-- Hsieh et al., *FlowPrefill: Decoupling Preemption from Prefill Scheduling Granularity to Mitigate Head-of-Line Blocking in LLM Serving*, 2026.
-- Coppock et al., *LithOS: An Operating System for Efficient Machine Learning on GPUs*, SOSP 2025.
-- Fan et al., *GPreempt: GPU Preemptive Scheduling Made General and Efficient*, USENIX ATC 2025.
+- Cheng et al., MPK: A Compiler and Runtime for Mega-Kernelizing Tensor Programs, OSDI 2026.
+- Coppock et al., LithOS: An Operating System for Efficient Machine Learning on GPUs, SOSP 2025.
+- Fan et al., GPreempt: GPU Preemptive Scheduling Made General and Efficient, USENIX ATC 2025.
+- Qiao et al., ConServe: Fine-Grained GPU Harvesting for LLM Online and Offline Co-Serving, 2024.
+- Hsieh et al., FlowPrefill: Decoupling Preemption from Prefill Scheduling Granularity, 2026.

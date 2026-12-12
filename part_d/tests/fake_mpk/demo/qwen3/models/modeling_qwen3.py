@@ -1,4 +1,3 @@
-"""Fake Qwen3 model for CPU tests: same attribute names, tiny tensors."""
 import torch
 
 
@@ -22,7 +21,6 @@ class _Plan:
     groups = [_Group()]
 
     def allocate_pool(self, spec, max_num_pages):
-        # real view shape is (layers, pages, page_size, heads, dim); tiny here
         pool = torch.zeros(2, _Cfg.num_hidden_layers, max_num_pages, 64, device="cpu")
         return pool, {0: {"k": pool[0], "v": pool[1]}}
 

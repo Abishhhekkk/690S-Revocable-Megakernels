@@ -1,16 +1,7 @@
-"""Qwen3 MPK task graph.
-
-Same layers and grid sizes as MPK's tests/ci-tests/run_batch_perf.py (upstream ed771bda,
-Apache-2.0), with two changes:
-  * kv_cache is a parameter, so each kernel can use its own KV cache;
-  * all weights come from the passed-in model, so kernels built from the same model share
-    the weight tensors.
-"""
 import torch
 
 
 def grid_for_rmsnorm_linear_layer(size: int, use_cutlass_kernel: bool = True):
-    # same as demo/qwen3/demo.py
     if size % 64 == 0 and not use_cutlass_kernel:
         return size // 64
     if size / 96 > 400:
@@ -24,17 +15,14 @@ def grid_for_rmsnorm_linear_layer(size: int, use_cutlass_kernel: bool = True):
 
 def build_qwen3_graph(mpk, model, kv_cache, lm_head_weight, position_embeddings,
                       input_tokens, output_tokens):
-    """Add the whole Qwen3 forward pass to `mpk` (a mi.PersistentKernel).
 
-    kv_cache: (k_cache, v_cache) tensors shaped like model.model.kv_cache.
-    """
     import mirage as mi
 
     T = mpk.max_num_batched_tokens
     cfg = model.config
     hidden_size = cfg.hidden_size
     intermediate_size = cfg.intermediate_size
-    vocab_size = 153600                     # padded, see lm_head_weight
+    vocab_size = 153600
     num_q_heads = cfg.num_attention_heads
     num_kv_heads = cfg.num_key_value_heads
     head_dim = cfg.head_dim
@@ -64,14 +52,13 @@ def build_qwen3_graph(mpk, model, kv_cache, lm_head_weight, position_embeddings,
     argmax_part_index = buf("argmax_part_index", (T, mpk.num_workers), mi.int64)
     argmax_out = mpk.attach_input(torch_tensor=output_tokens, name="output_token")
 
-    # embedding
     w = mpk.attach_input(torch_tensor=model.model.embed_tokens.weight, name="embed_tokens")
     mpk.embed_layer(input=x, weight=w, output=y, grid_dim=(1, 1, 1), block_dim=(128, 1, 1),
                     input_source=1)
     x = y
 
     props = torch.cuda.get_device_properties(0)
-    use_splitk = (props.major * 10 + props.minor) == 100   # B200 only, as upstream
+    use_splitk = (props.major * 10 + props.minor) == 100
 
     for i, layer in enumerate(model.model.layers):
         w_norm = mpk.attach_input(torch_tensor=layer.input_layernorm.weight,
@@ -89,7 +76,6 @@ def build_qwen3_graph(mpk, model, kv_cache, lm_head_weight, position_embeddings,
 
         w_q_norm = mpk.attach_input(torch_tensor=layer.self_attn.q_norm.weight, name=f"layer_{i}_q_norm")
         w_k_norm = mpk.attach_input(torch_tensor=layer.self_attn.k_norm.weight, name=f"layer_{i}_k_norm")
-        # per-kernel KV cache
         k_cache = mpk.attach_input(torch_tensor=kv_cache[0][i], name=f"layer_{i}_k_cache")
         v_cache = mpk.attach_input(torch_tensor=kv_cache[1][i], name=f"layer_{i}_v_cache")
         mpk.paged_attention_layer(input=attn_in, k_cache=k_cache, v_cache=v_cache,
@@ -135,7 +121,6 @@ def build_qwen3_graph(mpk, model, kv_cache, lm_head_weight, position_embeddings,
                                            grid_dim=(hidden_size // 64, 1, 1), block_dim=(128, 1, 1))
         x = mlp_out
 
-    # final norm + lm_head + two-stage argmax (spread over all workers)
     w_norm = mpk.attach_input(torch_tensor=model.model.norm.weight, name="model_norm_weight")
     w_proj = mpk.attach_input(torch_tensor=lm_head_weight, name="lm_head")
     mpk.rmsnorm_layer(input=x, weight=w_norm, output=rmsnorm_out,

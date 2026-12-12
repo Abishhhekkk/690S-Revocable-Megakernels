@@ -1,13 +1,9 @@
-
 #pragma once
 
 #include <cuda_runtime.h>
 #include <cuda/atomic>
 #include <stdint.h>
 
-// =============================================================
-// SCHEDULER CONTROL STATES
-// =============================================================
 
 enum SchedulerStatus : int {
     SCHEDULER_IDLE = 0,
@@ -18,11 +14,7 @@ enum SchedulerStatus : int {
     SCHEDULER_ERROR = 5
 };
 
-// =============================================================
-// SCHEDULER CONTROL STRUCTURE
-// =============================================================
 
-// Maximum number of workers that one partial yield can report (>= SM count).
 #define MAX_RELEASE_SLOTS 128
 
 struct alignas(8) SchedulerControl {
@@ -38,27 +30,13 @@ struct alignas(8) SchedulerControl {
 
     unsigned long long yield_timestamp;
 
-    // ---- B3/B4 partial yield (appended; all-zero means the feature is unused) ----
-    //
-    // Live workers = total_workers + helper_workers
-    //                - released_workers - yielded_workers
-    //
-    // lock, release_pending, released_workers, helper_workers and the yielded_workers
-    // update that decides "last worker out" are only changed while holding `lock`,
-    // so a partial release, a helper joining and a full yield can never race.
     int lock;
-    int release_pending;      // host: number of workers to release (partial yield)
-    int released_workers;     // workers that exited because of a partial yield
-    int helper_workers;       // helper blocks that joined (B4)
-    int released_sm[MAX_RELEASE_SLOTS];   // %smid of each released worker
+    int release_pending;
+    int released_workers;
+    int helper_workers;
+    int released_sm[MAX_RELEASE_SLOTS];
 };
 
-// =============================================================
-// SYSTEM-SCOPE ATOMIC HELPERS
-// =============================================================
-
-// Host and GPU can use these helpers to access the same
-// control fields with system-scope atomic operations.
 
 __host__ __device__ inline void request_scheduler_yield(
     SchedulerControl* control
@@ -101,9 +79,6 @@ __host__ __device__ inline int get_scheduler_status(
     return state.load(cuda::memory_order_acquire);
 }
 
-// =============================================================
-// PARTIAL YIELD AND HELPER JOIN (B3/B4)
-// =============================================================
 
 __device__ inline void control_lock(SchedulerControl* control) {
     cuda::atomic_ref<int, cuda::thread_scope_system> lock(control->lock);
@@ -126,9 +101,6 @@ __device__ inline void control_unlock(SchedulerControl* control) {
     lock.store(0, cuda::memory_order_release);
 }
 
-// Field access inside the critical section. Values are also read by the host
-// while the kernel runs, so use relaxed system-scope atomics (the lock's
-// acquire/release gives the ordering between workers).
 __device__ inline int control_get(int& field) {
     return cuda::atomic_ref<int, cuda::thread_scope_system>(field)
         .load(cuda::memory_order_relaxed);
@@ -139,7 +111,6 @@ __device__ inline void control_set(int& field, int value) {
         .store(value, cuda::memory_order_relaxed);
 }
 
-// Must be called with the lock held.
 __device__ inline int control_live_workers(SchedulerControl* control) {
     return control_get(control->total_workers)
          + control_get(control->helper_workers)
@@ -153,20 +124,10 @@ __device__ inline unsigned int control_smid() {
     return smid;
 }
 
-// Partial yield: called by a worker at a task boundary (it holds no task).
-// Returns true if this worker was selected for release and must exit now.
-//
-// Selection rule: the first `release_pending` workers to reach a task boundary
-// are released (idle workers therefore go first, then workers that finish
-// their current task soonest). Never released:
-//   * the last live worker (so releasing k workers can never empty the kernel
-//     and can never trigger "last worker out");
-//   * any worker once a full yield is requested (the yield path owns exit).
 __device__ inline bool try_partial_release(SchedulerControl* control) {
     cuda::atomic_ref<int, cuda::thread_scope_system>
         pending(control->release_pending);
 
-    // Fast path: nothing to release, do not touch the lock.
     if (pending.load(cuda::memory_order_relaxed) <= 0) {
         return false;
     }
@@ -197,16 +158,7 @@ __device__ inline bool try_partial_release(SchedulerControl* control) {
     return released;
 }
 
-// B4: a helper block asks to join the running kernel. Returns its unique worker
-// slot (>= total_workers), or -1 if it must not join:
-//   * the kernel is not RUNNING (finished, yielded or failed): a helper must never
-//     run after the main kernel has exited;
-//   * a full yield has been requested;
-//   * no live worker is left.
 #ifdef B2_INJECTION
-// B2 fault injection (never compiled into the normal build): when set, every helper
-// block claims worker slot 0 instead of a unique slot, so helpers collide with each
-// other. Set from the host with cudaMemcpyToSymbol.
 __device__ int g_inject_helper_slot0 = 0;
 #endif
 

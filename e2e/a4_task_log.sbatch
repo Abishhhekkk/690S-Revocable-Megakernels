@@ -1,9 +1,4 @@
 #!/bin/bash
-# A4 repeated-yield robustness with the per-task log (patch 0006), Qwen3-1.7B b8 s512:
-# 50 random yields x 3 trials in task-boundary and drain mode, checked against a no-yield
-# control; then a short partial-yield regression (patch 0005 still works on top of 0006)
-# and the background-alone time.
-#   mkdir -p logs && sbatch e2e/a4_task_log.sbatch
 #SBATCH --job-name=c_a4_tasklog
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -18,7 +13,7 @@ set -euo pipefail
 REPO="${SLURM_SUBMIT_DIR:-$PWD}"
 PATCHED="${MPK_A3:-$HOME/mirage-a3}"
 OUT="$REPO/results/a4-${SLURM_JOB_ID:-local}"
-CACHE="$REPO/results/kernel_cache_a4"     # RuntimeConfig changed in 0006: fresh kernels
+CACHE="$REPO/results/kernel_cache_a4"
 
 echo "host: $(hostname)  date: $(date)  commit: $(git -C "$REPO" rev-parse --short HEAD)"
 module load cuda/12.8 conda/latest
@@ -34,7 +29,7 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 mkdir -p "$OUT" "$CACHE"
 show() { grep -E "^RESULT|^\[(task|drain)\]|^trial|^background|alone|Error|error:|Traceback" || true; }
 
-python "$REPO/e2e/partial_yield.py" compile --cache "$CACHE"      # background, urgent, urgent_w40
+python "$REPO/e2e/partial_yield.py" compile --cache "$CACHE"
 
 for mode in task drain; do
     echo "== A4 task log, yield mode $mode"

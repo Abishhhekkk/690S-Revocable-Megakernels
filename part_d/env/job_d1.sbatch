@@ -1,9 +1,4 @@
 #!/bin/bash
-# D1 on one A100. Submit from part_d/:  mkdir -p results && sbatch env/job_d1.sbatch
-# Stages: 0 sanity (run_batch_perf.py on the patched MPK), 1 compile (cached kernels are
-# skipped, so a requeued job resumes), 2 checks T0-T6.
-# Environment: conda env "mirage", CUDA 12.8, patched MPK at $MPK_A3 (default ~/mirage-a3).
-# 40 GB card only: sbatch --constraint=a100-40g env/job_d1.sbatch
 #SBATCH --job-name=d1-urgent
 #SBATCH --partition=gpu-highvram,gpu-preempt-highvram
 #SBATCH --gpus=1
@@ -21,7 +16,7 @@ MPK_A3="${MPK_A3:-$HOME/mirage-a3}"
 CACHE="${CACHE:-$PWD/kernel_cache}"
 K_LIST="${K_LIST:-16 32 48}"
 MODEL="${MODEL:-Qwen/Qwen3-1.7B}"
-BG_BATCHES="${BG_BATCHES:-8}"   # e.g. "1 8": batch 1 is deterministic, so T4a is a full bit-exact check
+BG_BATCHES="${BG_BATCHES:-8}"
 
 module load cuda/12.8 conda/latest
 [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env" || true
@@ -29,7 +24,7 @@ eval "$(conda shell.bash hook)"
 conda activate mirage
 export MIRAGE_HOME="$MPK_A3"
 export PYTHONPATH="$MPK_A3/python"
-export HF_HUB_OFFLINE=1          # model must already be in the HF cache
+export HF_HUB_OFFLINE=1
 export PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
 mkdir -p results "$CACHE"

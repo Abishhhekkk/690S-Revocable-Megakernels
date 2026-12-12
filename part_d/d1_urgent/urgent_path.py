@@ -1,21 +1,3 @@
-"""D1: pre-compiled urgent-request kernel, launched after the background kernel yields.
-
-    python d1_urgent/urgent_path.py compile --cache kernel_cache --k-list 16 32 48
-    python d1_urgent/urgent_path.py run     --cache kernel_cache --k-list 16 32 48
-
-Checks:
-  T0  kernels generate the full output; background output is deterministic
-  T1  urgent kernel loads from cache
-  T2  background and urgent kernels resident in one process
-  T3  urgent kernel shares the weights (no extra weight memory)
-  T4  repeated yield -> urgent run -> resume at random points
-        T4a background output identical to an uninterrupted run, on the requests that are
-            identical across all uninterrupted runs (MPK batch > 1 is nondeterministic by itself)
-        T4b urgent outputs after a yield diverge no more often than urgent alone
-            (the batch-1 kernel flips a near-tie token in ~2% of runs regardless)
-  T5  timings: yield, urgent run, resume, background overhead
-  T6  urgent kernel with fewer workers (one process per variant): latency vs SM count
-"""
 import argparse
 import collections
 import json
@@ -29,12 +11,12 @@ import time
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
-import torch  # noqa: E402
-from common.mpk_runner import (GB, PADDED_VOCAB, KernelCfg, MPKKernel, allocate_kv_cache,  # noqa: E402
+import torch
+from common.mpk_runner import (GB, PADDED_VOCAB, KernelCfg, MPKKernel, allocate_kv_cache,
                                check_patched_mpk, kernel_dir, load_shared, mem)
 
-BG_PROMPT = "."                              # as in run_batch_perf.py
-URGENT_PROMPT = "The capital of France is"   # differs from BG_PROMPT so KV mix-ups show
+BG_PROMPT = "."
+URGENT_PROMPT = "The capital of France is"
 
 
 def cfgs(a):
@@ -44,7 +26,7 @@ def cfgs(a):
     variants = []
     for w in a.k_list:
         check_worker_count(w)
-        sched_sms = -(-w // 8)                  # MPK on A100: 96 workers : 12 scheduler SMs
+        sched_sms = -(-w // 8)
         variants.append(KernelCfg(f"urgent_w{w}", batch=a.urgent_batch,
                                   batch_tokens=max(a.urgent_batch, 8), max_seq=a.urgent_seq,
                                   num_workers=w, num_schedulers=4 * sched_sms))
@@ -52,8 +34,6 @@ def cfgs(a):
 
 
 def check_worker_count(w):
-    """The LM head (153600 rows) and argmax are split evenly over the workers; each share
-    must be a multiple of 64 rows, otherwise the kernel faults with 'misaligned address'."""
     ok = PADDED_VOCAB % w == 0 and (PADDED_VOCAB // w) % 64 == 0
     if not ok:
         good = [x for x in range(8, 97) if PADDED_VOCAB % x == 0 and (PADDED_VOCAB // x) % 64 == 0]
@@ -73,7 +53,6 @@ def stats(xs):
                 p90=s[min(len(s) - 1, int(0.9 * len(s)))], max=s[-1])
 
 
-# ----------------------------------------------------------------------------- compile
 def cmd_compile(a):
     check_patched_mpk()
     bg, ur, variants = cfgs(a)
@@ -95,17 +74,16 @@ def cmd_compile(a):
                                 num_schedulers=k.num_schedulers, compile_s=k.timings["compile_s"])
         print(f"    compile time: {k.timings['compile_s']:.1f} s", flush=True)
         k.finalize()
-        with open(done_marker, "w") as f:      # written only after a complete compile
+        with open(done_marker, "w") as f:
             f.write(f"{k.timings['compile_s']:.1f}\n")
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     old = json.load(open(a.out)) if os.path.exists(a.out) else {}
-    old.update(report)                     # keep timings of kernels compiled in earlier runs
+    old.update(report)
     with open(a.out, "w") as f:
         json.dump(old, f, indent=2)
     print(f"\nwrote {a.out}")
 
 
-# ----------------------------------------------------------------------------- run
 def cmd_run(a):
     rng = random.Random(a.seed)
     R = dict(config=vars(a), gpu=torch.cuda.get_device_name(0), mem=[], checks={})
@@ -115,7 +93,6 @@ def cmd_run(a):
     bg_cfg, ur_cfg, variants = cfgs(a)
     R["mem"].append(mem("start (CUDA context)"))
 
-    # ---- setup: weights once, then the two kernels -----------------------------------
     shared = load_shared(a.model, bg_cfg)
     R["load_model_s"] = shared.timings["load_model_s"]
     R["mem"].append(mem("weights + background KV"))
@@ -140,13 +117,9 @@ def cmd_run(a):
         "T3 urgent kernel did not copy weights", added < 0.5 * w_gb,
         f"(urgent kernel added {added:.2f} GB; weights are {w_gb:.2f} GB)")
 
-    # ---- references ------------------------------------------------------------------
-    ur.set_prompts([URGENT_PROMPT]); ur.run()                  # warm-up
+    ur.set_prompts([URGENT_PROMPT]); ur.run()
     ur_warm = ur.outputs()
-    # Background references. MPK at batch > 1 is not deterministic even without yields
-    # (some requests differ between uninterrupted runs), so T4a checks bit-exactness only on
-    # requests that were identical in every uninterrupted run.
-    bg.set_prompts([BG_PROMPT]); bg.run()                      # warm-up
+    bg.set_prompts([BG_PROMPT]); bg.run()
     bg_runs, bg_ms = [bg.outputs()], []
     for _ in range(a.bg_ref_runs):
         bg.set_prompts([BG_PROMPT]); bg_ms.append(bg.run())
@@ -154,8 +127,6 @@ def cmd_run(a):
     bg_ref, t_bg_ref = bg_runs[-1], statistics.median(bg_ms)
     det_rows = [r for r in range(len(bg_ref)) if all(o[r] == bg_ref[r] for o in bg_runs)]
     nondet_rows = [r for r in range(len(bg_ref)) if r not in det_rows]
-    # The batch-1 kernel is not bit-deterministic (near-tie tokens flip in ~2% of runs),
-    # so the reference is the most common output over many alone runs.
     ur_ms_alone, alone_outs = [], []
     for _ in range(a.alone_runs):
         ur.set_prompts([URGENT_PROMPT]); ur_ms_alone.append(ur.run())
@@ -165,7 +136,6 @@ def cmd_run(a):
     print(f"background alone: {t_bg_ref:.1f} ms for {len(bg_ref[0])} tokens/request")
     print(f"urgent alone:     {statistics.median(ur_ms_alone):.1f} ms, says: {ur.text(0)[:80]!r}")
 
-    # T0: guard against T4 comparing empty outputs.
     got = [len(o) for o in bg_ref] + [len(ur_ref[0])]
     want = bg.expected_tokens() + ur.expected_tokens()[:1]
     R["checks"]["T0a_generates"] = check(
@@ -185,12 +155,11 @@ def cmd_run(a):
         save(a.out, R)
         sys.exit("T0a failed: kernels do not generate tokens, so T4/T5 would be meaningless. Stopping.")
 
-    # ---- T4: launch-on-yield, repeated ------------------------------------------------
     trials = []
     bg_ok = ur_ok = True
     for t in range(a.trials):
         bg.set_prompts([BG_PROMPT])
-        ur.set_prompts([URGENT_PROMPT])          # staged before the urgent arrival
+        ur.set_prompts([URGENT_PROMPT])
         t_start = time.perf_counter()
         bg.launch()
         events = []
@@ -198,16 +167,16 @@ def cmd_run(a):
             time.sleep(rng.uniform(a.gap_ms[0], a.gap_ms[1]) / 1000.0)
             t_arrive = time.perf_counter()
             yielded, y_ms = bg.yield_now()
-            if not yielded:                      # background already finished
+            if not yielded:
                 break
             t_freed = time.perf_counter()
-            u_ms = ur.run()                      # urgent on the freed GPU
+            u_ms = ur.run()
             t_udone = time.perf_counter()
             u_out = ur.outputs()
             same_u = u_out == ur_ref
             ur_ok &= same_u
             u_div = None if same_u else first_diff(u_out[0], ur_ref[0])
-            ur.set_prompts([URGENT_PROMPT])      # stage the next urgent request
+            ur.set_prompts([URGENT_PROMPT])
             r_ms = bg.resume()
             events.append(dict(yield_ms=y_ms, urgent_ms=u_ms,
                                arrival_to_urgent_done_ms=(t_udone - t_arrive) * 1000,
@@ -267,7 +236,6 @@ def cmd_run(a):
               f"median over trials {T5['bg_overhead_per_yield_median_ms']:.2f} ms")
     R["trials"] = trials
 
-    # ---- summary, saved before T6 -----------------------------------------------------
     full_ms = statistics.median(ur_ms_alone)
     R["urgent_ref_tokens"] = ur_ref[0]
     R["urgent_full_ms"] = full_ms
@@ -283,15 +251,13 @@ def cmd_run(a):
     save(a.out, R)
     print(f"\nwrote {a.out}   T1-T5 all checks passed: {R['all_pass']}")
 
-    # ---- T6: urgent kernel on fewer workers, one process per variant -------------------
-    # A device fault invalidates the CUDA context, so each variant runs in a subprocess.
     del ur, bg, ur_pool, ur_kv, shared
     torch.cuda.empty_cache()
     for v in variants:
         if not os.path.isdir(kernel_dir(a.cache, v, a.model)):
             print(f"skip {v.name}: not compiled")
             continue
-        if a.t6_inprocess:                       # used by the CPU fake-MPK test
+        if a.t6_inprocess:
             cmd_variant(a, v.name)
             continue
         cmd = [sys.executable, os.path.abspath(__file__), "variant", "--name", v.name,
@@ -325,7 +291,6 @@ def first_diff(x, y):
 
 
 def fisher_one_sided(a, n1, b, n2):
-    """P(>= b divergences in condition 2 by chance, given the totals)."""
     from math import comb
     K, N = a + b, n1 + n2
     return sum(comb(n2, k) * comb(n1, K - k) / comb(N, K) for k in range(b, min(K, n2) + 1))
@@ -338,7 +303,6 @@ def save(path, R):
 
 
 def cmd_variant(a, name=None):
-    """T6 for ONE variant: urgent kernel on fewer workers. Appends to the run JSON."""
     name = name or a.name
     bg_cfg, ur_cfg, variants = cfgs(a)
     v = next(x for x in variants if x.name == name)

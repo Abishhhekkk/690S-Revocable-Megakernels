@@ -1,8 +1,4 @@
 #!/bin/bash
-# C scale run on Qwen3-8B: partial yield (P1-P3) + full yield (F), priority stream, static
-# split, stock vs patched, and the HF no-megakernel baseline on the same GPU.
-# sm80 attention: 8B has 4 q heads per kv head -> batch tokens <= 16 (we use 8).
-#   mkdir -p logs && sbatch e2e/scale8b.sbatch
 #SBATCH --job-name=c_scale8b
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err

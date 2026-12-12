@@ -1,6 +1,3 @@
-"""Fake tokenizer for CPU tests; shadows transformers only via tests/fake_mpk."""
-
-
 class _Enc:
     def __init__(self, ids):
         self.input_ids = ids

@@ -1,17 +1,3 @@
-"""Fake MPK for CPU tests of the D1 control flow.
-
-Models the behaviour D1 depends on:
-  * launch is asynchronous (a thread decodes one step every STEP_S seconds)
-  * request_revocation() + wait() stop at the next step and keep a checkpoint; wait()
-    raises if the kernel finished before the revocation
-  * resume() continues from the checkpoint
-  * the next token depends on the weights and on this kernel's KV cache, so a KV mix-up
-    between kernels changes the output
-  * a completed generation consumes the requests; the next launch generates nothing until
-    init_request_func() (also called at load)
-  * launching, or calling init_request_func(), while another kernel runs is recorded in
-    VIOLATIONS
-"""
 import json
 import os
 import threading
@@ -52,7 +38,6 @@ class PersistentKernel:
         self._served = False
         self.__finalized__ = False
 
-    # graph building: remember attached tensors, accept any layer call
     def attach_input(self, torch_tensor, name):
         self.attached[name] = torch_tensor
         return _T(torch_tensor)
@@ -79,7 +64,7 @@ class PersistentKernel:
             d = json.load(f)
         assert d["B"] == self.max_num_batched_requests and d["S"] == self.max_seq_length, \
             "kernel compiled for a different config"
-        self.init_request_func()            # real MPK does this once at load time
+        self.init_request_func()
 
     def init_request_func(self):
         with _lock:
@@ -88,19 +73,18 @@ class PersistentKernel:
         self.meta["step"].zero_()
         self._served = False
 
-    # fake decoding --------------------------------------------------------------------
     def _decode(self):
-        if self._served:                     # requests already used up: nothing to do
+        if self._served:
             return
         m = self.meta
         tok, step, pl = m["tokens"], m["step"], m["prompt_lengths"]
-        kv = self.attached["layer_0_k_cache"]            # this kernel's cache
+        kv = self.attached["layer_0_k_cache"]
         w = int(abs(self.attached["lm_head"].double().sum().item()) * 1000) % 1000
         flat = kv.view(-1)
         while not self._stop.is_set():
             done = True
             for r in range(step.shape[0]):
-                if step[r] == 0:                           # prefill: KV for every prompt token
+                if step[r] == 0:
                     base0 = (r * self.max_seq_length) % flat.numel()
                     for i in range(int(pl[r]) - 1):
                         flat[(base0 + i) % flat.numel()] = int(tok[r, i]) % 97
@@ -109,20 +93,17 @@ class PersistentKernel:
                 if s + 1 >= self.max_seq_length:
                     continue
                 done = False
-                # Write KV at position s, read positions 0..s of this request only.
-                # Integer math: the default dtype is bfloat16, which would round the KV
-                # term away.
                 base = (r * self.max_seq_length) % flat.numel()
                 t = int(tok[r, s])
-                flat[(base + s) % flat.numel()] = t % 97                    # write own KV
-                kv_sig = int(flat[base: base + s + 1].double().sum().item()) % 997  # read own KV
+                flat[(base + s) % flat.numel()] = t % 97
+                kv_sig = int(flat[base: base + s + 1].double().sum().item()) % 997
                 tok[r, s + 1] = (t * 31 + kv_sig + w + s) % 50000
                 step[r] = s + 1
             if done:
                 self._served = True
                 return
-            time.sleep(STEP_S)                             # one decode step
-        self._ckpt = True                                  # stopped at a step boundary
+            time.sleep(STEP_S)
+        self._ckpt = True
 
     def _start(self):
         with _lock:

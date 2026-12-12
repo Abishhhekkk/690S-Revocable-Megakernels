@@ -1,21 +1,3 @@
-"""A4 repeated-yield robustness on MPK, checked with the per-task execution log (patch 0006).
-
-Each completed task is logged as (launch_id, task_id), task_id = iteration << 32 | position
-in the task graph, written before the task triggers its event (so log order is a valid
-completion order). The yield mode comes from MPK_YIELD_MODE (task | drain) at init.
-
-    python e2e/a4_task_log.py compile --cache results/kernel_cache_a4
-    MPK_YIELD_MODE=task python e2e/a4_task_log.py run --cache results/kernel_cache_a4 --yields 50
-
-Checks per yield trial, against a no-yield control run with logging on:
-  exactly_once   no (iteration, task) appears twice
-  complete       the set of (iteration, task) equals the control's (nothing lost or extra)
-  launches       yields + 1 distinct launch ids, each with some tasks
-  iter_order     for every task position, iteration i completes before i+1 (only claimed
-                 if the control satisfies it too)
-  output         generated tokens identical to the control on deterministic rows
-Writes a CSV log per run for the B1 checker when --log-dir is given.
-"""
 import argparse
 import collections
 import csv
@@ -28,7 +10,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from partial_yield import (REPO, KernelCfg, MPKKernel, check_patched_mpk,  # noqa: E402
+from partial_yield import (REPO, KernelCfg, MPKKernel, check_patched_mpk,
                            kernel_dir, load_shared, prompt_ids, stage)
 
 
@@ -45,7 +27,6 @@ def analyse(records):
     cnt = collections.Counter(keys)
     dups = [k for k, c in cnt.items() if c > 1]
     per_launch = collections.Counter(l for l, _ in records)
-    # iteration order per position: index of (i, p) must be below index of (i+1, p)
     first = {}
     bad_order = 0
     for idx, k in enumerate(keys):
@@ -54,7 +35,6 @@ def analyse(records):
         nxt = first.get((it + 1, pos))
         if nxt is not None and nxt < idx:
             bad_order += 1
-    # launches must appear as contiguous blocks in increasing order
     seq = [l for l, _ in records]
     blocks = [seq[0]] if seq else []
     for l in seq[1:]:
@@ -104,12 +84,11 @@ def cmd_run(a):
         stage(k, rows)
         return k.run(), k.outputs()
 
-    # timing without logging (the kernel only checks a null pointer) ------------------------
     plain()
     t_off = [plain()[0] for _ in range(a.timing_runs)]
 
     k.mpk.enable_task_logging(a.capacity)
-    k.mpk.collect_task_log()                           # start empty
+    k.mpk.collect_task_log()
 
     def control():
         t, out = plain()
@@ -146,7 +125,7 @@ def cmd_run(a):
             time.sleep(rng.uniform(0.2, 1.8) * bg_ms / (a.yields + 1) / 1000)
             ok, ms = k.yield_now()
             if not ok:
-                break                                  # finished before the yield landed
+                break
             ys.append(ms)
             done += 1
             k.resume()

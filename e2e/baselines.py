@@ -1,19 +1,3 @@
-"""C baselines against yielding, one A100, Qwen3-1.7B (kernels shared with partial_yield.py).
-
-  prio   Priority stream: the background megakernel runs (96 workers, all SMs); the urgent
-         kernel is launched on a high-priority CUDA stream next to it, no yield. Expect it
-         to get (almost) no SMs until the background finishes.
-  split  Static split (MIG/MPS-style): the background is built with 48 workers and the
-         urgent kernel with 40, and both always run side by side. Measures the
-         background's throughput with half the GPU and the urgent latency next to it.
-
-    python e2e/baselines.py compile --cache results/kernel_cache_py2
-    python e2e/baselines.py prio  --cache results/kernel_cache_py2 --out prio.json
-    python e2e/baselines.py split --cache results/kernel_cache_py2 --out split.json
-
-Urgent prompts are staged (request reset) before the background starts, so only the
-launch happens at the arrival time.
-"""
 import argparse
 import json
 import os
@@ -23,9 +7,9 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from partial_yield import (REPO, Bg, KernelCfg, MPKKernel, allocate_kv_cache,  # noqa: E402
+from partial_yield import (REPO, Bg, KernelCfg, MPKKernel, allocate_kv_cache,
                            check_patched_mpk, kernel_dir, load_shared, prompt_ids, stage)
-import torch  # noqa: E402
+import torch
 
 
 def cfgs(a):
@@ -57,7 +41,6 @@ def cmd_compile(a):
 
 
 class Ur:
-    """Urgent kernel launched on its own stream; completion seen through an event."""
 
     def __init__(self, k, priority):
         self.k, self.s, self.ev = k, torch.cuda.Stream(priority=priority), None
@@ -70,8 +53,6 @@ class Ur:
 
 
 def side_by_side(a, bgk, urk, priority, name):
-    """Reference runs alone, then trials with the urgent kernel launched into a running
-    background. Returns the result dict."""
     tok = bgk.shared.tokenizer
     bg_rows = [prompt_ids(tok, a.bg_prompt, 100 + r) for r in range(bgk.cfg.batch)]
     ur_rows = [prompt_ids(tok, a.urgent_prompt, 7)]
@@ -93,7 +74,7 @@ def side_by_side(a, bgk, urk, priority, name):
         urk.wait()
         return (time.perf_counter() - t0) * 1000, urk.outputs()
 
-    bg_alone(), ur_alone()                                          # warm-up
+    bg_alone(), ur_alone()
     bg.tokens_so_far()
     bgr = [bg_alone() for _ in range(a.ref_runs)]
     urr = [ur_alone() for _ in range(3)]
@@ -109,7 +90,7 @@ def side_by_side(a, bgk, urk, priority, name):
     rng = random.Random(a.seed)
     trials = []
     for t in range(a.trials):
-        stage(urk, ur_rows)                     # request reset needs an idle GPU
+        stage(urk, ur_rows)
         stage(bgk, bg_rows)
         t_launch = time.perf_counter()
         bg.launch()
@@ -156,7 +137,7 @@ def cmd_side(a, split):
     check_patched_mpk()
     bg_cfg, ur_cfg, half_cfg, small_cfg = cfgs(a)
     b, u = (half_cfg, small_cfg) if split else (bg_cfg, ur_cfg)
-    shared = load_shared(a.model, bg_cfg)       # KV sized for the batch; same for both bg kernels
+    shared = load_shared(a.model, bg_cfg)
     bgk = MPKKernel(shared, b).load(kernel_dir(a.cache, b, a.model))
     urk = MPKKernel(shared, u, allocate_kv_cache(shared, u)[1]).load(kernel_dir(a.cache, u, a.model))
     R = side_by_side(a, bgk, urk, priority=-1 if not split else 0, name="split" if split else "prio")

@@ -1,11 +1,4 @@
 #!/bin/bash
-# B2/B3/B4: build the partial-yield test + fault-injection build on an A100 and run the
-# whole validation suite (clean runs must pass, planted bugs must be caught).
-#
-# From the repo root:
-#   mkdir -p logs && sbatch scripts/test_b2_a100.sbatch
-# Last line of logs/b2_suite-<jobid>.out is "B2 SUITE PASS" or "B2 SUITE FAIL".
-#
 #SBATCH --job-name=b2_suite
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err

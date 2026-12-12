@@ -1,6 +1,4 @@
 #!/bin/bash
-# Partial yield on MPK (patch 0005): compile, then correctness + urgent-on-freed-SMs run.
-#   mkdir -p logs && sbatch e2e/partial_yield.sbatch
 #SBATCH --job-name=c_partial_yield
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -15,7 +13,7 @@ set -euo pipefail
 REPO="${SLURM_SUBMIT_DIR:-$PWD}"
 MPK_A3="${MPK_A3:-$HOME/mirage-a3}"
 OUT="$REPO/results/partial-${SLURM_JOB_ID:-local}"
-CACHE="$REPO/results/kernel_cache_py2"    # separate: these kernels include patch 0005 (v2)
+CACHE="$REPO/results/kernel_cache_py2"
 
 echo "host: $(hostname)  date: $(date)  commit: $(git -C "$REPO" rev-parse --short HEAD)"
 module load cuda/12.8 conda/latest
@@ -29,8 +27,6 @@ which python && python --version
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 mkdir -p "$OUT" "$CACHE"
 
-# Sweep: release K background workers, urgent kernel with W workers (+ ceil(W/8) scheduler
-# SMs) on the freed SMs.
 for kw in ${SWEEP:-24:20 32:24 48:40}; do
     K=${kw%%:*}; W=${kw##*:}
     python "$REPO/e2e/partial_yield.py" compile --cache "$CACHE" --urgent-workers "$W"
@@ -41,7 +37,6 @@ for kw in ${SWEEP:-24:20 32:24 48:40}; do
         || echo "RUN FAILED: release $K"
 done
 
-# No-yield overhead: background alone with partial yield compiled in, switched off vs on.
 for rep in 1 2; do
     for py in 0 1; do
         MPK_PARTIAL_YIELD=$py python "$REPO/e2e/partial_yield.py" bench --cache "$CACHE" \

@@ -1,5 +1,5 @@
 diff --git a/include/mirage/persistent_kernel/persistent_kernel.cuh b/include/mirage/persistent_kernel/persistent_kernel.cuh
-index 873e064b..e6fcb96f 100644
+index 873e064b..ec861531 100644
 --- a/include/mirage/persistent_kernel/persistent_kernel.cuh
 +++ b/include/mirage/persistent_kernel/persistent_kernel.cuh
 @@ -40,6 +40,7 @@
@@ -220,7 +220,7 @@ index 873e064b..e6fcb96f 100644
    }
  }
  
-@@ -1320,23 +1422,95 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+@@ -1320,23 +1422,93 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
             my_last_worker);
  #endif
      size_t cur_event_pos[2], last_event_pos[2];
@@ -264,8 +264,6 @@ index 873e064b..e6fcb96f 100644
      }
  
 -    size_t worker_queue_next_free_task_pos[MAX_WORKER_PER_SCHEDULER];
-+    // Publish a valid initial checkpoint before the scheduler can be revoked.
-+    // This also covers a revocation requested immediately after launch.
 +    for (int i = 0; i < 2; i++) {
 +      checkpoint->cur_event_pos[i] = cur_event_pos[i];
 +    }
@@ -326,7 +324,7 @@ index 873e064b..e6fcb96f 100644
          //__threadfence();
          // last_event_id = config.sched_queue_last_ready_event_id[sched_id];
          // last_event_id =
-@@ -1345,7 +1519,16 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+@@ -1345,7 +1517,16 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
              &config
                   .sched_queue_last_ready_event_id[sched_queue_ids[queue_idx]]);
  
@@ -343,7 +341,7 @@ index 873e064b..e6fcb96f 100644
            break;
          } else {
            queue_idx = (queue_idx == num_sched_queues - 1) ? 0 : queue_idx + 1;
-@@ -1353,6 +1536,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+@@ -1353,6 +1534,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
          // nanosleep to avoid overwhelming I/O
          __nanosleep(10);
        }
@@ -354,7 +352,7 @@ index 873e064b..e6fcb96f 100644
        // Make sure the schedule queue is not overflow
        assert(cur_event_pos[queue_idx] + config.per_sched_queue_len >
               last_event_pos[queue_idx]);
-@@ -1409,6 +1596,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+@@ -1409,6 +1594,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
                compute_task_id(iteration_num + 1, 1 /*begin_task_graph*/));
            // Use st.relaxed to make sure writes to worker_queues is visible to
            // worker CTAs before we increase its last_ready_task_id
@@ -365,7 +363,7 @@ index 873e064b..e6fcb96f 100644
            atom_add_release_gpu_u64(
                &config.worker_queue_last_ready_task_id[next_worker], 1);
  #ifdef MPK_ENABLE_VERBOSE
-@@ -1448,6 +1639,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+@@ -1448,6 +1637,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
                    compute_task_id(iteration_num, position_index));
                // Use st.relaxed to make sure writes to worker_queues is visible
                // to worker CTAs before we increase its last_ready_task_id
@@ -376,7 +374,7 @@ index 873e064b..e6fcb96f 100644
                atom_add_release_gpu_u64(
                    &config.worker_queue_last_ready_task_id[next_worker], 1);
  
-@@ -1502,6 +1697,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+@@ -1502,6 +1695,10 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
                compute_task_id(iteration_num, i));
            // Use st.relaxed to make sure writes to worker_queues is visible to
            // worker CTAs before we increase its last_ready_task_id
@@ -387,7 +385,7 @@ index 873e064b..e6fcb96f 100644
            atom_add_release_gpu_u64(
                &config.worker_queue_last_ready_task_id[next_worker], 1);
  
-@@ -1522,6 +1721,21 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+@@ -1522,6 +1719,21 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
          }
        }
        cur_event_pos[queue_idx] += 1;
@@ -409,7 +407,7 @@ index 873e064b..e6fcb96f 100644
      }
    }
  }
-@@ -1576,6 +1790,30 @@ static void
+@@ -1576,6 +1788,30 @@ static void
                              std::map<std::string, void *> const &model_tensors);
  
  static RuntimeConfig global_runtime_config;
@@ -440,7 +438,7 @@ index 873e064b..e6fcb96f 100644
  
  // Global model tensors map for runtime tensor lookup
  static std::map<std::string, void *> global_model_tensors;
-@@ -1717,7 +1955,26 @@ extern "C" void
+@@ -1717,7 +1953,26 @@ extern "C" void
    int num_schedulers = num_local_schedulers + num_remote_schedulers;
  
    // Initialize nvshmem
@@ -468,11 +466,10 @@ index 873e064b..e6fcb96f 100644
    // Increase printf FIFO to avoid losing debug messages from device.
    cudaDeviceSetLimit(cudaLimitPrintfFifoSize, 128 * 1024 * 1024);
  
-@@ -1816,6 +2073,85 @@ extern "C" void
+@@ -1816,6 +2071,84 @@ extern "C" void
  
    // Initialize worker queue last task id
    // Each worker now maintains a local and a remote worker queue
-+  // Allocate persistent revocation control state.
 +  global_runtime_config.resume_mode = 0;
 +  global_runtime_config.revocation_control =
 +      gpu_malloc<RevocationControl>(sizeof(RevocationControl));
@@ -554,7 +551,7 @@ index 873e064b..e6fcb96f 100644
    global_runtime_config.worker_queue_last_ready_task_id =
        gpu_malloc<unsigned long long int>((num_workers * 2) *
                                           sizeof(unsigned long long int));
-@@ -1956,13 +2292,14 @@ extern "C" void
+@@ -1956,13 +2289,14 @@ extern "C" void
  
  // Entry point for C/C++
  // TODO: change launch config
@@ -571,7 +568,7 @@ index 873e064b..e6fcb96f 100644
      int end_of_task_graph_event_pos = global_runtime_config.num_events - 1;
      prepare_kernel<<<dim3(global_runtime_config.num_workers, 1, 1),
                       dim3(128, 1, 1),
-@@ -1975,6 +2312,12 @@ extern "C" void launch_persistent_kernel(cudaStream_t default_stream) {
+@@ -1975,6 +2309,12 @@ extern "C" void launch_persistent_kernel(cudaStream_t default_stream) {
  #ifdef USE_NVSHMEM
      nvshmem_barrier_all();
  #endif
@@ -584,7 +581,7 @@ index 873e064b..e6fcb96f 100644
    }
    int num_schedulers = global_runtime_config.num_local_schedulers +
                         global_runtime_config.num_remote_schedulers;
-@@ -2038,26 +2381,211 @@ extern "C" void launch_persistent_kernel(cudaStream_t default_stream) {
+@@ -2038,26 +2378,207 @@ extern "C" void launch_persistent_kernel(cudaStream_t default_stream) {
                          MAX_DYNAMIC_SHARED_MEMORY_SIZE /*smem*/>>>(
          global_runtime_config);
  #endif
@@ -638,8 +635,6 @@ index 873e064b..e6fcb96f 100644
 +  }
 +#endif
 +  cudaError_t err;
-+  // Reset only the revocation counter; queue tails and checkpoints are the
-+  // state that makes this a resume rather than a fresh launch.
 +  *host_revocation_state = 0;
 +  err = cudaMemcpyAsync(&global_runtime_config.revocation_control->schedulers_stopped,
 +                        host_revocation_state,
@@ -722,8 +717,6 @@ index 873e064b..e6fcb96f 100644
 +          err = publish_revocation_state(
 +              static_cast<int>(RevocationState::REVOKED));
 +        } else if (err == cudaSuccess) {
-+          // Natural termination raced the revoke request, or a participant
-+          // failed to acknowledge the drain. There is no resumable snapshot.
 +          persistent_kernel_checkpoint_valid = false;
 +        }
 +      }
@@ -806,7 +799,7 @@ index 873e064b..e6fcb96f 100644
    gpu_free(global_runtime_config.worker_queue_last_ready_task_id);
    gpu_free(global_runtime_config.sched_queue_last_ready_event_id);
    gpu_free(global_runtime_config.sched_queue_next_free_event_id);
-@@ -2116,4 +2644,10 @@ extern "C" void finalize_persistent_kernel() {
+@@ -2116,4 +2637,10 @@ extern "C" void finalize_persistent_kernel() {
  #endif
    cudaStreamDestroy(global_runtime_config.worker_stream);
    cudaStreamDestroy(global_runtime_config.scheduler_stream);
@@ -874,7 +867,7 @@ index 3d70f5a9..8fffe45d 100644
    int num_gpus, my_gpu_id;
    int num_events;
 diff --git a/python/mirage/engine/launch_server.py b/python/mirage/engine/launch_server.py
-index 163601c7..65ba6258 100644
+index 163601c7..655282c4 100644
 --- a/python/mirage/engine/launch_server.py
 +++ b/python/mirage/engine/launch_server.py
 @@ -3,9 +3,14 @@
@@ -947,13 +940,12 @@ index 163601c7..65ba6258 100644
          )
          return {
              "id": "cmpl-0",
-@@ -169,6 +178,40 @@ async def completions(request: Request):
+@@ -169,6 +178,38 @@ async def completions(request: Request):
          }
  
  
 +@app.post("/admin/yield")
 +async def yield_kernel(request: Request):
-+    """Drain MPK schedulers/workers and preserve active decode state."""
 +    engine: LLMEngine = request.app.state.engine
 +    if engine.model_runner.world_size > 1:
 +        raise HTTPException(
@@ -970,7 +962,6 @@ index 163601c7..65ba6258 100644
 +
 +@app.post("/admin/resume")
 +async def resume_kernel(request: Request):
-+    """Resume the serving kernel from its in-memory checkpoint."""
 +    engine: LLMEngine = request.app.state.engine
 +    if engine.model_runner.world_size > 1:
 +        raise HTTPException(
@@ -989,19 +980,18 @@ index 163601c7..65ba6258 100644
  
  
 diff --git a/python/mirage/engine/llm_engine.py b/python/mirage/engine/llm_engine.py
-index 2bc24a75..9ab71051 100644
+index 2bc24a75..b1f6aa16 100644
 --- a/python/mirage/engine/llm_engine.py
 +++ b/python/mirage/engine/llm_engine.py
-@@ -177,6 +177,8 @@ class LLMEngine:
+@@ -177,6 +177,7 @@ class LLMEngine:
  
          # Serialises ring-buffer writes so two callers do not interleave.
          self._submit_lock = threading.RLock()
-+        # Serialises yield/resume/close transitions, which may block on GPU work.
 +        self._kernel_control_lock = threading.Lock()
  
          # Shared streaming monitor — replaces per-request polling threads.
          self._monitor: _StreamingMonitor
-@@ -184,6 +186,9 @@ class LLMEngine:
+@@ -184,6 +185,9 @@ class LLMEngine:
          # Background kernel bookkeeping.
          self._kernel_launched: threading.Event = threading.Event()
          self._kernel_thread: threading.Thread | None = None
@@ -1011,7 +1001,7 @@ index 2bc24a75..9ab71051 100644
          self._closed = False
  
          # Launch MPK kernels
-@@ -225,6 +230,9 @@ class LLMEngine:
+@@ -225,6 +229,9 @@ class LLMEngine:
          with self._submit_lock:
              if self._closed:
                  raise RuntimeError("LLMEngine is closed")
@@ -1021,17 +1011,12 @@ index 2bc24a75..9ab71051 100644
              rid = self._next_rid
              self._next_rid += 1
              if stream:
-@@ -254,8 +262,94 @@ class LLMEngine:
+@@ -254,8 +261,88 @@ class LLMEngine:
              finally:
                  self.runtime.release_request(rid)
  
 +    def yield_kernel(self) -> None:
-+        """Drain the MPK worker/scheduler loops and preserve active decode state.
 +
-+        The call blocks until the GPU is safe to hand off. In distributed mode,
-+        invoke it on every MPI rank. Existing requests remain paused and can
-+        continue after :meth:`resume`.
-+        """
 +        with self._kernel_control_lock:
 +            with self._submit_lock:
 +                if self._closed:
@@ -1057,7 +1042,6 @@ index 2bc24a75..9ab71051 100644
 +                raise
 +
 +    def resume(self) -> None:
-+        """Resume decoding from the in-memory MPK checkpoint."""
 +        with self._kernel_control_lock:
 +            with self._submit_lock:
 +                if self._closed:
@@ -1116,7 +1100,7 @@ index 2bc24a75..9ab71051 100644
      def _ensure_kernel_running(self) -> None:
          """Launch the persistent kernel once in a background daemon thread."""
          if self._kernel_launched.is_set():
-@@ -265,9 +359,7 @@ class LLMEngine:
+@@ -265,9 +352,7 @@ class LLMEngine:
                  return
              self.runtime.reset()
              self.runtime.start()
@@ -1127,7 +1111,7 @@ index 2bc24a75..9ab71051 100644
              self._kernel_launched.set()
  
      def _submit_stream(
-@@ -304,20 +396,31 @@ class LLMEngine:
+@@ -304,20 +389,29 @@ class LLMEngine:
  
      def close(self) -> None:
          """Signal the GPU kernel to shut down at the next idle cycle."""
@@ -1163,8 +1147,6 @@ index 2bc24a75..9ab71051 100644
 +            try:
 +                self.runtime.request_shutdown()
 +                if was_yielded:
-+                    # The shutdown flag is visible when the saved scheduler
-+                    # reaches its next batch boundary after resuming.
 +                    self._start_kernel_thread(resume=True)
 +                    with self._submit_lock:
 +                        self._yielded = False
@@ -1177,7 +1159,7 @@ index 2bc24a75..9ab71051 100644
 +            if monitor_error is not None:
 +                raise monitor_error
 diff --git a/python/mirage/engine/model_runner.py b/python/mirage/engine/model_runner.py
-index 7f8b9987..b56f39cb 100644
+index 7f8b9987..f4616c63 100644
 --- a/python/mirage/engine/model_runner.py
 +++ b/python/mirage/engine/model_runner.py
 @@ -4,6 +4,7 @@
@@ -1196,7 +1178,7 @@ index 7f8b9987..b56f39cb 100644
  
      # ── Execution ─────────────────────────────────────────────────────────────
  
-@@ -121,10 +123,35 @@ class ModelRunner:
+@@ -121,10 +123,33 @@ class ModelRunner:
          requests and poll completions through :attr:`runtime`.
          """
          self.mpk()
@@ -1211,11 +1193,9 @@ index 7f8b9987..b56f39cb 100644
 +            self._kernel_active.clear()
 +
 +    def request_yield(self) -> None:
-+        """Ask the running kernel to drain; its owner thread performs the wait."""
 +        self.mpk.persistent_kernel.request_revocation()
 +
 +    def resume(self) -> None:
-+        """Resume the preserved kernel and wait for its next stop request."""
 +        self.mpk.persistent_kernel.resume()
 +        self._kernel_active.set()
 +        try:
@@ -1234,10 +1214,10 @@ index 7f8b9987..b56f39cb 100644
      # ── Private helpers ───────────────────────────────────────────────────────
  
 diff --git a/python/mirage/mpk/persistent_kernel.py b/python/mirage/mpk/persistent_kernel.py
-index 3fad5e71..944f0e1f 100644
+index 3fad5e71..572e3a45 100644
 --- a/python/mirage/mpk/persistent_kernel.py
 +++ b/python/mirage/mpk/persistent_kernel.py
-@@ -138,11 +138,47 @@ static PyObject *launch_func(PyObject *self, PyObject *args) {
+@@ -138,8 +138,44 @@ static PyObject *launch_func(PyObject *self, PyObject *args) {
      return NULL;
    }
    stream = (cudaStream_t)PyLong_AsVoidPtr(py_stream);
@@ -1252,7 +1232,7 @@ index 3fad5e71..944f0e1f 100644
 +
 +  Py_RETURN_NONE;
 +}
-+
+ 
 +static PyObject *resume_func(PyObject *self, PyObject *args) {
 +  PyObject *py_stream;
 +  if (!PyArg_ParseTuple(args, "O", &py_stream)) {
@@ -1268,10 +1248,10 @@ index 3fad5e71..944f0e1f 100644
 +                 cudaGetErrorString(err));
 +    return NULL;
 +  }
- 
-   Py_RETURN_NONE;
- }
- 
++
++  Py_RETURN_NONE;
++}
++
 +static PyObject *request_revocation_func(PyObject *self, PyObject *args) {
 +  cudaError_t err = request_persistent_kernel_revocation();
 +  if (err != cudaSuccess) {
@@ -1280,12 +1260,9 @@ index 3fad5e71..944f0e1f 100644
 +                 cudaGetErrorString(err));
 +    return NULL;
 +  }
-+  Py_RETURN_NONE;
-+}
-+
- static PyObject *wait_func(PyObject *self, PyObject *args) {
-   cudaError_t err;
-   Py_BEGIN_ALLOW_THREADS
+   Py_RETURN_NONE;
+ }
+ 
 @@ -157,6 +193,10 @@ static PyObject *wait_func(PyObject *self, PyObject *args) {
    Py_RETURN_NONE;
  }
@@ -1360,16 +1337,12 @@ index 3fad5e71..944f0e1f 100644
          if self.profiler_tensor is not None:
              from .profiler_persistent import export_to_csv, export_to_perfetto_trace
  
-@@ -3611,12 +3668,74 @@ class PersistentKernel:
+@@ -3611,12 +3668,64 @@ class PersistentKernel:
          if not self.__finalized__:
              self.finalize()
  
 +    def request_revocation(self) -> None:
-+        """Request a coordinated in-memory checkpoint.
 +
-+        In distributed mode, call this method on every MPI rank. Call wait()
-+        before resume(); checkpoints live in GPU memory for this object/process.
-+        """
 +        if not self._kernel_running:
 +            raise RuntimeError("persistent kernel is not running")
 +        was_requested = self._revocation_requested
@@ -1381,7 +1354,6 @@ index 3fad5e71..944f0e1f 100644
 +            raise
 +
 +    def yield_kernel(self) -> None:
-+        """Drain the persistent kernel and save a resumable in-memory checkpoint."""
 +        self.request_revocation()
 +        self.wait()
 +        if not self._checkpoint_ready:
@@ -1389,7 +1361,6 @@ index 3fad5e71..944f0e1f 100644
 +
      def wait(self) -> None:
 -        """Block until both persistent GPU streams have exited."""
-+        """Wait until the kernel has drained after revocation or completed normally."""
 +        requested = self._revocation_requested
          self.wait_func()
 +        self._kernel_running = False
@@ -1402,14 +1373,10 @@ index 3fad5e71..944f0e1f 100644
 +
 +    @property
 +    def checkpoint_available(self) -> bool:
-+        """Whether the last wait produced a resumable in-memory checkpoint."""
 +        return self._checkpoint_ready
 +
 +    def resume(self, **kwargs) -> None:
-+        """Resume a drained kernel from its in-memory queues and checkpoints.
 +
-+        In distributed mode, call resume() on every MPI rank.
-+        """
 +        if not self._checkpoint_ready:
 +            raise RuntimeError("no revoked kernel checkpoint is available")
 +        stream = kwargs.get("default_stream", None)
@@ -1438,11 +1405,10 @@ index 3fad5e71..944f0e1f 100644
          self.__finalized__ = True
 diff --git a/tests/python/test_llm_engine_yield.py b/tests/python/test_llm_engine_yield.py
 new file mode 100644
-index 00000000..a1dd230f
+index 00000000..1cd69b34
 --- /dev/null
 +++ b/tests/python/test_llm_engine_yield.py
-@@ -0,0 +1,140 @@
-+"""CPU-only tests for the LLMEngine yield/resume control flow."""
+@@ -0,0 +1,138 @@
 +
 +from __future__ import annotations
 +
@@ -1459,7 +1425,6 @@ index 00000000..a1dd230f
 +
 +
 +def _load_llm_engine():
-+    """Load LLMEngine with lightweight package stubs, without CUDA imports."""
 +    names = (
 +        "mirage",
 +        "mirage.engine",

@@ -1,9 +1,4 @@
 #!/bin/bash
-# A5 performance measurements on the current tree (patches 0001-0006): yield latency, resume
-# call, cost per yield+resume cycle (0-100 yields, 5 reps, no pause), task and drain mode,
-# on Qwen3-1.7B batch 8 and Qwen3-8B batch 1 (deterministic, so also the 8B identical check).
-# One CSV for Vijay: results/a5-<job>/a5_runs.csv
-#   mkdir -p logs && sbatch e2e/a5_overhead.sbatch
 #SBATCH --job-name=c_a5_overhead
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -18,7 +13,7 @@ set -euo pipefail
 REPO="${SLURM_SUBMIT_DIR:-$PWD}"
 PATCHED="${MPK_A3:-$HOME/mirage-a3}"
 OUT="$REPO/results/a5-${SLURM_JOB_ID:-local}"
-CACHE="$REPO/results/kernel_cache_a4"     # built with 0006; 1.7B b8 kernel already there
+CACHE="$REPO/results/kernel_cache_a4"
 
 echo "host: $(hostname)  date: $(date)  commit: $(git -C "$REPO" rev-parse --short HEAD)"
 module load cuda/12.8 conda/latest
@@ -39,7 +34,7 @@ M8=(--model Qwen/Qwen3-8B --batch 1)
 python "$REPO/e2e/a5_overhead.py" compile "${M17[@]}" --cache "$CACHE"
 python "$REPO/e2e/a5_overhead.py" compile "${M8[@]}" --cache "$CACHE"
 
-run() {  # name, then model args
+run() {
     local name=$1; shift
     for mode in task drain; do
         echo "== $name $mode"

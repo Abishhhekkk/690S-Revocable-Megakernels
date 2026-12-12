@@ -1,7 +1,4 @@
 #!/bin/bash
-# A3 validation on A100: MPK yield/resume mid-decode, outputs must match an
-# uninterrupted run. Uses the A3 MPK tree (default ~/mirage-a3).
-# Submit from the repo root:  mkdir -p logs && sbatch profiling/a3_yield_test.sbatch
 #SBATCH --job-name=a3_yield_test
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -35,7 +32,7 @@ export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
 export HF_HUB_OFFLINE=1
 mkdir -p "$OUT"
 
-one() {  # name R yields gap_ms pause_ms mode(task|drain) [--random-gap]
+one() {
     local name=$1 R=$2 Y=$3 G=$4 P=$5 M=$6 X=${7:-} d="$OUT/$1"
     local T=$(( R > 8 ? R : 8 ))
     mkdir -p "$d"
@@ -50,13 +47,11 @@ one() {  # name R yields gap_ms pause_ms mode(task|drain) [--random-gap]
     grep -E "^\[a3\] \{" "$d/stdout.txt" | head -1 || true
 }
 
-# R=1: reference x2, then task-boundary vs drain yields (same random schedule)
 one base1_R1     1 0  0   0  task
 one base2_R1     1 0  0   0  task
 one task5_R1     1 5  250 20 task
 one task50_R1    1 50 20  2  task  --random-gap
 one drain50_R1   1 50 20  2  drain --random-gap
-# R=8
 one base1_R8     8 0  0   0  task
 one task5_R8     8 5  250 20 task
 one task50_R8    8 50 20  2  task  --random-gap

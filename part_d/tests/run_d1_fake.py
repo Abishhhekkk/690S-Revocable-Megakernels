@@ -1,11 +1,3 @@
-"""Run d1_urgent/urgent_path.py against the fake MPK (tests/fake_mpk) on a CPU.
-
-    python tests/run_d1_fake.py              # expected: RESULT: PASS
-    python tests/run_d1_fake.py A_shared_kv  # planted bug, expected: RESULT: FAIL
-
-Tests control flow only (yield/resume order, output comparison, KV separation, no launch
-while another kernel runs). Not performance, memory or real MPK behaviour.
-"""
 import functools
 import os
 import shutil
@@ -17,9 +9,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 os.environ["MIRAGE_HOME"] = os.path.join(HERE, "fake_mpk")
 
-import torch  # noqa: E402
+import torch
 
-# ---- make "cuda" mean "cpu" -------------------------------------------------------------
 def _cpu(fn):
     @functools.wraps(fn)
     def w(*a, **k):
@@ -43,18 +34,15 @@ torch.cuda.current_stream = lambda *a: types.SimpleNamespace(synchronize=lambda:
 torch.device = lambda *a, **k: __import__("contextlib").nullcontext()
 
 sys.path.insert(0, os.path.join(ROOT, "d1_urgent"))
-import urgent_path  # noqa: E402
-import mirage  # noqa: E402  (the fake, via MIRAGE_HOME)
-import json  # noqa: E402
+import urgent_path
+import mirage
+import json
 
 
 MUTANTS = {
-    # A: urgent kernel accidentally gets the BACKGROUND's KV cache
     "A_shared_kv": lambda: setattr(urgent_path, "allocate_kv_cache",
                                    lambda sh, cfg: (sh.model.model.kv_cache[0], sh.model.model.kv_cache)),
-    # B: yield_now() reports success but never stops the background kernel
     "B_no_yield": lambda: setattr(urgent_path.MPKKernel, "yield_now", lambda self: (True, 0.0)),
-    # C: resume() silently does nothing
     "C_no_resume": lambda: setattr(urgent_path.MPKKernel, "resume", lambda self: 0.0),
 }
 
@@ -75,7 +63,7 @@ def main():
                     "--yields-per-trial", "3", "--gap-ms", "20", "120"] + common + run_extra
         urgent_path.main()
         R = json.load(open(out_r))
-    except Exception as e:          # an MPK error from a planted bug counts as detected
+    except Exception as e:
         print(f"\nRESULT: FAIL (crashed: {type(e).__name__}: {e})")
         return 1
     try:

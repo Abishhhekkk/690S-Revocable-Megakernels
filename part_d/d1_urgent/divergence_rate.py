@@ -1,13 +1,3 @@
-"""Compare how often the urgent output diverges with and without a preceding yield.
-
-    python d1_urgent/divergence_rate.py --cache kernel_cache --runs 200
-
-Conditions, alternated in blocks so clock/thermal drift affects both equally:
-  ALONE  urgent kernel with nothing else running
-  YIELD  background launched, yielded at a random point, urgent runs, background resumes
-Reference = most common urgent output. Per run: match or first differing token.
-Reports both rates and a one-sided Fisher exact test (YIELD worse than ALONE).
-"""
 import argparse
 import collections
 import json
@@ -19,7 +9,7 @@ from math import comb
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
-from common.mpk_runner import KernelCfg, MPKKernel, allocate_kv_cache, kernel_dir, load_shared  # noqa: E402
+from common.mpk_runner import KernelCfg, MPKKernel, allocate_kv_cache, kernel_dir, load_shared
 
 BG_PROMPT = "."
 URGENT_PROMPT = "The capital of France is"
@@ -33,7 +23,6 @@ def first_diff(a, b):
 
 
 def fisher_one_sided(a, n1, b, n2):
-    """P(condition 2 has >= b divergences | totals), i.e. is condition 2 worse?"""
     K, N = a + b, n1 + n2
     return sum(comb(n2, k) * comb(n1, K - k) / comb(N, K) for k in range(b, min(K, n2) + 1))
 
@@ -67,7 +56,6 @@ def main():
         ur.run()
         return ur.outputs()[0]
 
-    # background reference: one uninterrupted run
     bg.set_prompts([BG_PROMPT]); bg.run()
     bg_ref = bg.outputs()
 
@@ -82,7 +70,7 @@ def main():
         done = 0
         while done < n:
             bg.set_prompts([BG_PROMPT])
-            ur.set_prompts([URGENT_PROMPT])          # prepared while GPU is free
+            ur.set_prompts([URGENT_PROMPT])
             bg.launch()
             k = 0
             while k < a.yields_per_bg and done < n:
@@ -106,7 +94,6 @@ def main():
         print(f"  progress: alone {len(runs['ALONE'])}/{a.runs}, yield {len(runs['YIELD'])}/{a.runs} "
               f"({time.time() - t0:.0f} s)", flush=True)
 
-    # reference = most common urgent output over everything
     counts = collections.Counter(json.dumps(o) for o in runs["ALONE"] + runs["YIELD"])
     ref = json.loads(counts.most_common(1)[0][0])
     print(f"\nreference (most common output, seen {counts.most_common(1)[0][1]} times): "

@@ -1,7 +1,4 @@
 #!/bin/bash
-# C: end-to-end urgent-request experiment (Qwen3-1.7B, one A100).
-#   mkdir -p logs && sbatch e2e/e2e.sbatch                    # smoke: each policy, 10 s, 1 urgent/s
-#   mkdir -p logs && sbatch --export=ALL,MODE=full e2e/e2e.sbatch
 #SBATCH --job-name=c_e2e
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -33,7 +30,7 @@ mkdir -p "$OUT" "$CACHE"
 
 python "$REPO/e2e/run_e2e.py" compile --cache "$CACHE"
 
-one() {  # policy rate duration seed
+one() {
     local p=$1 r=$2 d=$3 s=$4 m=task
     [ "$p" = drain ] && m=drain
     MPK_YIELD_MODE=$m python "$REPO/e2e/run_e2e.py" run --cache "$CACHE" --policy "$p" \
@@ -44,7 +41,7 @@ one() {  # policy rate duration seed
 if [ "$MODE" = smoke ]; then
     for p in preempt drain wait; do one "$p" 1 10 0; done
 else
-    one preempt 0 60 0                                    # background alone
+    one preempt 0 60 0
     for r in 0.25 0.5 1 2; do
         for p in preempt drain wait; do one "$p" "$r" 60 0; done
     done

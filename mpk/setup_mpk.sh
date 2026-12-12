@@ -1,15 +1,4 @@
 #!/bin/bash
-# Build our patched MPK tree: upstream mirage @ MPK_BASE + mpk/patches/*.patch.
-#
-#   mpk/setup_mpk.sh [DEST]        default DEST=~/mirage-a3
-#
-# Needs an existing, already-built mirage checkout (MIRAGE_SRC, default ~/mirage,
-# built with `pip install -e .`). DEST is a git worktree of it at MPK_BASE with
-# the patches applied; it reuses MIRAGE_SRC's compiled core and deps through
-# symlinks, so nothing is rebuilt (our patches only touch headers and Python,
-# which MPK compiles per model at run time). Light enough for a login node.
-#
-# Use it by putting DEST/python first on PYTHONPATH (see profiling/a3_yield_test.sbatch).
 set -euo pipefail
 
 MPK_BASE="${MPK_BASE:-ed771bda}"
@@ -29,7 +18,6 @@ for p in "$PATCHES"/*.patch; do
     git -C "$DEST" apply --index "$p"
 done
 
-# reuse the compiled core and the dependency headers of MIRAGE_SRC
 for f in "$MIRAGE_SRC"/python/mirage/core.cpython-*.so "$MIRAGE_SRC/python/mirage/lib"; do
     ln -s "$f" "$DEST/python/mirage/$(basename "$f")"
 done
