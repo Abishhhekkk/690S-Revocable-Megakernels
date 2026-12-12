@@ -1,0 +1,281 @@
+diff --git a/include/mirage/persistent_kernel/persistent_kernel.cuh b/include/mirage/persistent_kernel/persistent_kernel.cuh
+index 167606e..422c44f 100644
+--- a/include/mirage/persistent_kernel/persistent_kernel.cuh
++++ b/include/mirage/persistent_kernel/persistent_kernel.cuh
+@@ -1271,6 +1271,11 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+       return;
+     }
+ 
++    unsigned long long trace_start_ns = 0;
++    if (config.task_trace != nullptr) {
++      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(trace_start_ns));
++    }
++
+ #ifdef MPK_ENABLE_PROFILING
+     if (task_desc->task_type != TASK_TERMINATE) {
+       PROFILER_EVENT_START(task_desc->task_type, task_counter);
+@@ -1314,6 +1319,29 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+ 
+     // Trigger event
+     if (threadIdx.x == 0) {
++      if (config.task_trace != nullptr) {
++        // record BEFORE the trigger so a dependent's start can never precede this end
++        unsigned long long trace_end_ns;
++        unsigned int trace_sm;
++        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(trace_end_ns));
++        asm volatile("mov.u32 %0, %%smid;" : "=r"(trace_sm));
++        unsigned long long slot = atomicAdd(config.task_trace_count, 1ULL);
++        if (slot < config.task_trace_cap) {
++          TaskTraceRec *rec = &config.task_trace[slot];
++          rec->start_ns = trace_start_ns;
++          rec->end_ns = trace_end_ns;
++          rec->task_pos =
++              static_cast<unsigned int>(get_task_position_index(task_ids[queue_pos]));
++          rec->iter =
++              static_cast<unsigned int>(get_task_iteration_num(task_ids[queue_pos]));
++          rec->launch = static_cast<unsigned int>(config.task_trace_launch);
++          rec->sm = trace_sm;
++          rec->worker = static_cast<unsigned int>(worker_id);
++          rec->task_type = static_cast<unsigned int>(task_desc->task_type);
++          rec->dep_event = task_desc->dependent_event;
++          rec->trig_event = task_desc->trigger_event;
++        }
++      }
+       EventId event_id = task_desc->trigger_event;
+       size_t event_index = get_event_position_index(event_id);
+       if (!is_nvshmem_event(event_id)) {
+@@ -1915,6 +1943,9 @@ static cudaStream_t release_cmd_stream = nullptr;
+ static std::vector<cudaStream_t> release_rejoin_streams;
+ static std::vector<int> release_req_shadow;
+ static int *release_rejoin_ids = nullptr;
++// B5 task trace (host side)
++static unsigned long long task_trace_cap_host = 0;
++static int task_trace_next_launch = 1;
+ static int *host_revocation_state = nullptr;
+ static std::mutex revocation_mutex;
+ static bool revocation_requested = false;
+@@ -2283,6 +2314,25 @@ extern "C" void
+         cudaGetErrorString(revocation_init_err));
+   }
+ 
++  // B5 task trace: MPK_TASK_TRACE=<records> turns it on (56 bytes per record)
++  global_runtime_config.task_trace = nullptr;
++  global_runtime_config.task_trace_count = nullptr;
++  global_runtime_config.task_trace_cap = 0;
++  global_runtime_config.task_trace_launch = 0;
++  task_trace_cap_host = 0;
++  if (char const *tt = std::getenv("MPK_TASK_TRACE")) {
++    unsigned long long cap = std::strtoull(tt, nullptr, 10);
++    if (cap > 0) {
++      global_runtime_config.task_trace =
++          gpu_malloc<TaskTraceRec>(sizeof(TaskTraceRec) * cap);
++      global_runtime_config.task_trace_count =
++          gpu_malloc<unsigned long long>(sizeof(unsigned long long));
++      cudaMemset(global_runtime_config.task_trace_count, 0, sizeof(unsigned long long));
++      global_runtime_config.task_trace_cap = cap;
++      task_trace_cap_host = cap;
++    }
++  }
++
+   // B5 partial release state
+   {
+     global_runtime_config.worker_id_map = nullptr;
+@@ -2554,6 +2604,13 @@ extern "C" cudaError_t launch_persistent_kernel(cudaStream_t default_stream) {
+     return err;
+   }
+   revocation_requested = false;
++  if (global_runtime_config.task_trace_count != nullptr) {
++    // a fresh launch starts a new trace
++    err = cudaMemset(global_runtime_config.task_trace_count, 0, sizeof(unsigned long long));
++    if (err != cudaSuccess) return err;
++    task_trace_next_launch = 1;
++    global_runtime_config.task_trace_launch = 0;
++  }
+   // B5: a fresh launch starts with empty queues, so nothing may stay released.
+   if (global_runtime_config.worker_release_req != nullptr) {
+     std::fill(release_req_shadow.begin(), release_req_shadow.end(), 0);
+@@ -2607,6 +2664,9 @@ extern "C" cudaError_t resume_persistent_kernel(cudaStream_t default_stream) {
+   err = publish_revocation_state(static_cast<int>(RevocationState::RUNNING));
+   if (err != cudaSuccess) return err;
+   global_runtime_config.resume_mode = 1;
++  if (global_runtime_config.task_trace != nullptr) {
++    global_runtime_config.task_trace_launch = task_trace_next_launch++;
++  }
+   err = launch_persistent_kernel_impl(default_stream, true);
+   global_runtime_config.resume_mode = 0;
+   if (err == cudaSuccess) {
+@@ -2850,6 +2910,9 @@ extern "C" cudaError_t rejoin_released_workers(int const *ids, int n) {
+   RuntimeConfig rejoin_config = global_runtime_config;
+   rejoin_config.resume_mode = 1; // start from the worker's checkpoint
+   rejoin_config.worker_id_map = release_rejoin_ids;
++  if (rejoin_config.task_trace != nullptr) {
++    rejoin_config.task_trace_launch = task_trace_next_launch++;
++  }
+   worker_kernel<<<dim3(n, 1, 1),
+                   dim3(WORKER_NUM_THREADS, 1, 1),
+                   MAX_DYNAMIC_SHARED_MEMORY_SIZE,
+@@ -2857,6 +2920,30 @@ extern "C" cudaError_t rejoin_released_workers(int const *ids, int n) {
+   return cudaGetLastError();
+ }
+ 
++// B5 task trace export. dst may be nullptr (only count/cap are returned). Copies at most
++// min(count, cap, max_records) records. Call after the kernel has finished.
++extern "C" cudaError_t export_task_trace(void *dst,
++                                         unsigned long long max_records,
++                                         unsigned long long *count_out,
++                                         unsigned long long *cap_out) {
++  if (global_runtime_config.task_trace == nullptr) {
++    return cudaErrorInvalidResourceHandle;
++  }
++  unsigned long long count = 0;
++  cudaError_t err = cudaMemcpy(&count, global_runtime_config.task_trace_count,
++                               sizeof(count), cudaMemcpyDeviceToHost);
++  if (err != cudaSuccess) return err;
++  *count_out = count;
++  *cap_out = task_trace_cap_host;
++  unsigned long long n = std::min(count, task_trace_cap_host);
++  n = std::min(n, max_records);
++  if (dst != nullptr && n > 0) {
++    err = cudaMemcpy(dst, global_runtime_config.task_trace,
++                     sizeof(TaskTraceRec) * n, cudaMemcpyDeviceToHost);
++  }
++  return err;
++}
++
+ extern "C" bool persistent_kernel_checkpoint_available() {
+   std::lock_guard<std::mutex> lock(revocation_mutex);
+   return persistent_kernel_checkpoint_valid;
+@@ -2877,6 +2964,10 @@ extern "C" void finalize_persistent_kernel() {
+   global_runtime_config.worker_release_cursor = nullptr;
+   gpu_free(release_rejoin_ids);
+   release_rejoin_ids = nullptr;
++  gpu_free(global_runtime_config.task_trace);
++  global_runtime_config.task_trace = nullptr;
++  gpu_free(global_runtime_config.task_trace_count);
++  global_runtime_config.task_trace_count = nullptr;
+   for (cudaStream_t rs : release_rejoin_streams) cudaStreamDestroy(rs);
+   release_rejoin_streams.clear();
+   if (release_cmd_stream != nullptr) cudaStreamDestroy(release_cmd_stream);
+diff --git a/include/mirage/persistent_kernel/runtime_header.h b/include/mirage/persistent_kernel/runtime_header.h
+index f9c5f1f..d182ec1 100644
+--- a/include/mirage/persistent_kernel/runtime_header.h
++++ b/include/mirage/persistent_kernel/runtime_header.h
+@@ -446,6 +446,22 @@ struct WorkerCheckpoint {
+   int acknowledged;
+ };
+ 
++// Optional per-task trace (B5, env MPK_TASK_TRACE=<capacity in records>): one record per
++// executed task, written by the worker. Layout is mirrored by TASK_TRACE_DTYPE in python.
++struct TaskTraceRec {
++  unsigned long long start_ns; // %globaltimer after the task's dependency wait
++  unsigned long long end_ns;   // %globaltimer before the task triggers its event
++  unsigned int task_pos;       // task position index in the task graph
++  unsigned int iter;           // iteration number (decode step)
++  unsigned int launch;         // 0 = main launch, >0 = rejoin/resume launch
++  unsigned int sm;             // %smid
++  unsigned int worker;         // logical worker id
++  unsigned int task_type;
++  unsigned long long dep_event;  // event this task waits on (EVENT_INVALID_ID = none)
++  unsigned long long trig_event; // event this task triggers
++};
++static_assert(sizeof(TaskTraceRec) == 56, "TaskTraceRec must be 56 bytes");
++
+ struct RuntimeConfig {
+   RevocationControl *revocation_control;
+   SchedulerCheckpoint *scheduler_checkpoints;
+@@ -459,6 +475,10 @@ struct RuntimeConfig {
+   int *worker_release_req;                      // [num_workers] host -> scheduler
+   unsigned long long *worker_release_cursor;    // [num_workers] scheduler -> worker
+   int *worker_id_map;                           // rejoin launch: blockIdx.x -> worker id
++  TaskTraceRec *task_trace;                     // nullptr = tracing off
++  unsigned long long *task_trace_count;
++  unsigned long long task_trace_cap;
++  int task_trace_launch;
+ 
+   int num_workers, num_local_schedulers, num_remote_schedulers, num_graphs;
+   int num_gpus, my_gpu_id;
+diff --git a/python/mirage/mpk/persistent_kernel.py b/python/mirage/mpk/persistent_kernel.py
+index 9a3d355..134e31d 100644
+--- a/python/mirage/mpk/persistent_kernel.py
++++ b/python/mirage/mpk/persistent_kernel.py
+@@ -218,6 +218,32 @@ static PyObject *worker_states_func(PyObject *self, PyObject *args) {
+   return list;
+ }
+ 
++static PyObject *task_trace_info_func(PyObject *self, PyObject *args) {
++  unsigned long long count = 0, cap = 0;
++  cudaError_t err = export_task_trace(nullptr, 0, &count, &cap);
++  if (err != cudaSuccess) {
++    PyErr_Format(PyExc_RuntimeError, "task trace info failed (is MPK_TASK_TRACE set?): %s",
++                 cudaGetErrorString(err));
++    return NULL;
++  }
++  return Py_BuildValue("(KK)", count, cap);
++}
++
++static PyObject *task_trace_func(PyObject *self, PyObject *args) {
++  Py_buffer view;
++  if (!PyArg_ParseTuple(args, "w*", &view)) return NULL;
++  unsigned long long count = 0, cap = 0;
++  cudaError_t err = export_task_trace(view.buf, (unsigned long long)(view.len / 56),
++                                      &count, &cap);
++  PyBuffer_Release(&view);
++  if (err != cudaSuccess) {
++    PyErr_Format(PyExc_RuntimeError, "task trace export failed: %s",
++                 cudaGetErrorString(err));
++    return NULL;
++  }
++  Py_RETURN_NONE;
++}
++
+ static PyObject *rejoin_workers_func(PyObject *self, PyObject *args) {
+   PyObject *seq;
+   if (!PyArg_ParseTuple(args, "O", &seq)) return NULL;
+@@ -301,6 +327,8 @@ static PyMethodDef ModuleMethods[] = {
+   {"request_worker_release_func", request_worker_release_func, METH_VARARGS, "release k workers (B5)"},
+   {"worker_states_func", worker_states_func, METH_VARARGS, "read worker ParticipantState values (B5)"},
+   {"rejoin_workers_func", rejoin_workers_func, METH_VARARGS, "rejoin released workers (B5)"},
++  {"task_trace_info_func", task_trace_info_func, METH_NOARGS, "task trace count/capacity (B5)"},
++  {"task_trace_func", task_trace_func, METH_VARARGS, "copy task trace records into a buffer (B5)"},
+   {"wait_func", wait_func, METH_NOARGS, "wait for persistent kernel"},
+   {"checkpoint_available_func", checkpoint_available_func, METH_NOARGS, "check for a resumable checkpoint"},
+   {"finalize_func", finalize_func, METH_VARARGS, "finalize persistent kernel"},
+@@ -3503,6 +3531,8 @@ class PersistentKernel:
+         self.request_worker_release_func = getattr(mod, "request_worker_release_func")
+         self.worker_states_func = getattr(mod, "worker_states_func")
+         self.rejoin_workers_func = getattr(mod, "rejoin_workers_func")
++        self.task_trace_info_func = getattr(mod, "task_trace_info_func")
++        self.task_trace_func = getattr(mod, "task_trace_func")
+         self.finalize_func = getattr(mod, "finalize_func")
+         self.load_i32_acquire = getattr(mod, "load_i32_acquire")
+         self.store_i32_release = getattr(mod, "store_i32_release")
+@@ -3643,6 +3673,8 @@ class PersistentKernel:
+         self.request_worker_release_func = getattr(mod, "request_worker_release_func")
+         self.worker_states_func = getattr(mod, "worker_states_func")
+         self.rejoin_workers_func = getattr(mod, "rejoin_workers_func")
++        self.task_trace_info_func = getattr(mod, "task_trace_info_func")
++        self.task_trace_func = getattr(mod, "task_trace_func")
+         self.finalize_func = getattr(mod, "finalize_func")
+         self.load_i32_acquire = getattr(mod, "load_i32_acquire")
+         self.store_i32_release = getattr(mod, "store_i32_release")
+@@ -3796,6 +3828,20 @@ class PersistentKernel:
+                                    f"{[(i, st[i]) for i in ids]}")
+             time.sleep(0.0005)
+ 
++    def task_trace(self):
++        """Per-task records of the last run (needs env MPK_TASK_TRACE=<records> at init).
++        Returns (records, count, capacity); count > capacity means the buffer overflowed."""
++        import numpy as np
++        dt = np.dtype([("start_ns", "<u8"), ("end_ns", "<u8"), ("task_pos", "<u4"),
++                       ("iter", "<u4"), ("launch", "<u4"), ("sm", "<u4"), ("worker", "<u4"),
++                       ("task_type", "<u4"), ("dep_event", "<u8"), ("trig_event", "<u8")])
++        assert dt.itemsize == 56
++        count, cap = self.task_trace_info_func()
++        arr = np.zeros(min(count, cap), dtype=dt)
++        if len(arr):
++            self.task_trace_func(arr)
++        return arr, int(count), int(cap)
++
+     def rejoin_workers(self, ids) -> None:
+         """Give released workers back to the kernel (they continue from their checkpoint)."""
+         if not self._kernel_running:
