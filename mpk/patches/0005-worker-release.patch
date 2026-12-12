@@ -1,0 +1,799 @@
+diff --git a/include/mirage/persistent_kernel/persistent_kernel.cuh b/include/mirage/persistent_kernel/persistent_kernel.cuh
+index d6edc75..167606e 100644
+--- a/include/mirage/persistent_kernel/persistent_kernel.cuh
++++ b/include/mirage/persistent_kernel/persistent_kernel.cuh
+@@ -20,6 +20,7 @@
+ #endif
+ #include "mpk_atoms.cuh"
+ #include "runtime_header.h"
++#include "worker_release.cuh"
+ #ifdef USE_NVSHMEM
+ #include <mpi.h>
+ #if defined(MIRAGE_GRACE_BLACKWELL)
+@@ -930,7 +931,8 @@ __device__ __forceinline__ void worker_checker(RuntimeConfig config) {
+   // int num_schedulers =
+   //    config.num_local_schedulers + config.num_remote_schedulers;
+ 
+-  assert(gridDim.x == config.num_workers);
++  // A rejoin launch (B5) starts fewer blocks and maps them with worker_id_map.
++  assert(gridDim.x == config.num_workers || config.worker_id_map != nullptr);
+   assert(config.num_workers <= MAX_NUM_WORKERS);
+   // We will reinterpret TaskDesc as an array of integers to
+   // collectively load it from device to shared memory
+@@ -1017,6 +1019,7 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+   __shared__ int active_queue_idx;
+   __shared__ int should_exit_worker;
+   __shared__ unsigned long long batch_start_pos;
++  __shared__ int worker_released;
+ 
+ #ifdef MPK_ENABLE_PROFILING
+   PROFILER_CLOSURE_PARAMS_DECL;
+@@ -1026,7 +1029,10 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+                 (threadIdx.x % WORKER_NUM_THREADS == 0));
+ 
+ #endif
+-  int const worker_id = blockIdx.x;
++  // B5: a rejoin launch runs blockIdx.x as the released worker slot worker_id_map[blockIdx.x]
++  int const worker_id = config.worker_id_map != nullptr
++                            ? config.worker_id_map[blockIdx.x]
++                            : (int)blockIdx.x;
+   worker_queues[0] = config.worker_queues[worker_id];
+   worker_queue_ids[0] = worker_id;
+   int num_worker_queues = 1;
+@@ -1040,6 +1046,7 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+   if (threadIdx.x == 0) {
+     active_queue_idx = 0;
+     should_exit_worker = 0;
++    worker_released = 0;
+     batch_start_pos = 0;
+ 
+     if (config.resume_mode && config.worker_checkpoints != nullptr) {
+@@ -1086,6 +1093,25 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+                      static_cast<int>(ParticipantState::IDLE));
+         }
+         while (true) {
++          // B5 partial release: leave once everything the scheduler queued for
++          // this worker before publishing the cursor has been executed. Checked
++          // BEFORE looking for more work (later entries, e.g. terminate, must
++          // not keep a released worker alive).
++          if (config.worker_release_cursor != nullptr && num_worker_queues == 1 &&
++              mirage::runtime::release_worker_should_leave(
++                  config.worker_release_cursor, worker_id, next_task_pos[0])) {
++            if (config.worker_checkpoints != nullptr) {
++              WorkerCheckpoint *checkpoint =
++                  &config.worker_checkpoints[worker_id];
++              checkpoint->consumed_task_pos[0] = next_task_pos[0];
++              checkpoint->active_queue_idx = 0;
++              __threadfence();
++              checkpoint->acknowledged = 1;
++            }
++            worker_released = 1;
++            should_exit_worker = 1;
++            break;
++          }
+           bool found_task = false;
+           for (int i = 0; i < num_worker_queues; i++) {
+             last_task_pos[i] =
+@@ -1125,7 +1151,9 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+       if (should_exit_worker) {
+         if (threadIdx.x == 0 && config.worker_states != nullptr) {
+           atomicExch(&config.worker_states[worker_id],
+-                     static_cast<int>(ParticipantState::STOPPED));
++                     static_cast<int>(worker_released
++                                          ? ParticipantState::RELEASED
++                                          : ParticipantState::STOPPED));
+         }
+         return;
+       }
+@@ -1395,6 +1423,36 @@ __device__ __forceinline__ void execute_worker(RuntimeConfig config) {
+   }
+ }
+ 
++// B5: next worker of this scheduler's range, skipping released workers.
++#define MPK_ADVANCE_WORKER()                                                   \
++  do {                                                                         \
++    if (release_enabled) {                                                     \
++      next_worker = mirage::runtime::release_next_live_worker(                 \
++          next_worker, (int)my_first_worker, (int)my_last_worker, release_skip); \
++    } else {                                                                   \
++      next_worker = (next_worker == my_last_worker - 1) ? my_first_worker     \
++                                                        : next_worker + 1;     \
++    }                                                                          \
++  } while (0)
++
++// B5: handle release requests for the workers of this range and make sure
++// next_worker is a live one.
++#define MPK_SERVICE_RELEASE()                                                  \
++  do {                                                                         \
++    if (release_enabled) {                                                     \
++      mirage::runtime::release_service_scheduler(                              \
++          config.worker_release_req,                                           \
++          config.worker_release_cursor,                                        \
++          (int)my_first_worker,                                                \
++          (int)my_last_worker,                                                 \
++          worker_queue_next_free_task_pos,                                     \
++          release_skip,                                                        \
++          &release_num_live);                                                  \
++      next_worker = mirage::runtime::release_current_live_worker(              \
++          next_worker, (int)my_first_worker, (int)my_last_worker, release_skip); \
++    }                                                                          \
++  } while (0)
++
+ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+                                                   int offset) {
+   int const num_schedulers =
+@@ -1519,7 +1577,19 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+     __threadfence();
+     checkpoint->acknowledged = 1;
+ 
++    // B5 partial release: only local schedulers of a single-GPU run.
++    bool release_skip[MAX_WORKER_PER_SCHEDULER];
++    int release_num_live = (int)(my_last_worker - my_first_worker);
++    bool const release_enabled = config.worker_release_cursor != nullptr &&
++                                 config.worker_release_req != nullptr &&
++                                 sched_id < config.num_local_schedulers &&
++                                 config.num_gpus == 1;
++    for (int i = 0; i < MAX_WORKER_PER_SCHEDULER; i++) {
++      release_skip[i] = false;
++    }
++
+     while (true) {
++      MPK_SERVICE_RELEASE();
+       if (get_revocation_state(config) >=
+           static_cast<int>(RevocationState::REVOKE_REQUESTED)) {
+         for (int i = 0; i < 2; i++) {
+@@ -1556,6 +1626,8 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+           atomicExch(&config.scheduler_states[sched_id],
+                      static_cast<int>(ParticipantState::IDLE));
+         }
++        // A release request must not wait for the next event.
++        MPK_SERVICE_RELEASE();
+         //__threadfence();
+         // last_event_id = config.sched_queue_last_ready_event_id[sched_id];
+         // last_event_id =
+@@ -1658,8 +1730,7 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+                  next_worker,
+                  last_task_id + 1);
+ #endif
+-          next_worker = (next_worker == my_last_worker - 1) ? my_first_worker
+-                                                            : next_worker + 1;
++          MPK_ADVANCE_WORKER();
+         }
+       } else if (e.event_type == EVENT_LAUNCH_DEPENDENT_TASKS) {
+         iteration_num = iteration_num + 1;
+@@ -1710,9 +1781,7 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+                        e.last_task_id);
+               }
+ #endif
+-              next_worker = (next_worker == my_last_worker - 1)
+-                                ? my_first_worker
+-                                : next_worker + 1;
++              MPK_ADVANCE_WORKER();
+             }
+           }
+         }
+@@ -1761,8 +1830,7 @@ __device__ __forceinline__ void execute_scheduler(RuntimeConfig config,
+                  next_worker,
+                  last_task_id + 1);
+ #endif
+-          next_worker = (next_worker == my_last_worker - 1) ? my_first_worker
+-                                                            : next_worker + 1;
++          MPK_ADVANCE_WORKER();
+         }
+       }
+       cur_event_pos[queue_idx] += 1;
+@@ -1836,6 +1904,17 @@ static void
+ 
+ static RuntimeConfig global_runtime_config;
+ static cudaStream_t revocation_stream = nullptr;
++// B5 partial release (host side). Two kinds of streams, both non-blocking, so
++// nothing here waits for the running persistent kernel:
++//  * release_cmd_stream: ONLY short copies/memsets (requests, state reads, resets).
++//    Nothing long-running may ever be launched on it, or later commands would
++//    queue behind that kernel.
++//  * one fresh stream per rejoin launch (release_rejoin_streams): the rejoined
++//    workers run on it until the decode ends. Sharing a stream would serialize them.
++static cudaStream_t release_cmd_stream = nullptr;
++static std::vector<cudaStream_t> release_rejoin_streams;
++static std::vector<int> release_req_shadow;
++static int *release_rejoin_ids = nullptr;
+ static int *host_revocation_state = nullptr;
+ static std::mutex revocation_mutex;
+ static bool revocation_requested = false;
+@@ -2204,6 +2283,27 @@ extern "C" void
+         cudaGetErrorString(revocation_init_err));
+   }
+ 
++  // B5 partial release state
++  {
++    global_runtime_config.worker_id_map = nullptr;
++    global_runtime_config.worker_release_req =
++        gpu_malloc<int>(sizeof(int) * num_workers);
++    global_runtime_config.worker_release_cursor =
++        gpu_malloc<unsigned long long>(sizeof(unsigned long long) * num_workers);
++    release_rejoin_ids = gpu_malloc<int>(sizeof(int) * num_workers);
++    cudaMemset(global_runtime_config.worker_release_req, 0,
++               sizeof(int) * num_workers);
++    cudaMemset(global_runtime_config.worker_release_cursor, 0,
++               sizeof(unsigned long long) * num_workers);
++    release_req_shadow.assign(num_workers, 0);
++    cudaError_t rel_err =
++        cudaStreamCreateWithFlags(&release_cmd_stream, cudaStreamNonBlocking);
++    if (rel_err != cudaSuccess) {
++      throw std::runtime_error(std::string("Failed to create release stream: ") +
++                               cudaGetErrorString(rel_err));
++    }
++  }
++
+   global_runtime_config.worker_queue_last_ready_task_id =
+       gpu_malloc<unsigned long long int>((num_workers * 2) *
+                                          sizeof(unsigned long long int));
+@@ -2454,6 +2554,21 @@ extern "C" cudaError_t launch_persistent_kernel(cudaStream_t default_stream) {
+     return err;
+   }
+   revocation_requested = false;
++  // B5: a fresh launch starts with empty queues, so nothing may stay released.
++  if (global_runtime_config.worker_release_req != nullptr) {
++    std::fill(release_req_shadow.begin(), release_req_shadow.end(), 0);
++    err = cudaMemsetAsync(global_runtime_config.worker_release_req, 0,
++                          sizeof(int) * global_runtime_config.num_workers,
++                          release_cmd_stream);
++    if (err != cudaSuccess) return err;
++    err = cudaMemsetAsync(global_runtime_config.worker_release_cursor, 0,
++                          sizeof(unsigned long long) *
++                              global_runtime_config.num_workers,
++                          release_cmd_stream);
++    if (err != cudaSuccess) return err;
++    err = cudaStreamSynchronize(release_cmd_stream);
++    if (err != cudaSuccess) return err;
++  }
+   return launch_persistent_kernel_impl(default_stream, false);
+ }
+ 
+@@ -2543,7 +2658,16 @@ extern "C" cudaError_t wait_persistent_kernel() {
+         cudaStreamSynchronize(global_runtime_config.scheduler_stream);
+     cudaError_t worker_err =
+         cudaStreamSynchronize(global_runtime_config.worker_stream);
++    // B5: workers that rejoined after a release run on their own streams
++    cudaError_t rejoin_err = cudaSuccess;
++    for (cudaStream_t rs : release_rejoin_streams) {
++      cudaError_t e = cudaStreamSynchronize(rs);
++      if (e != cudaSuccess && rejoin_err == cudaSuccess) rejoin_err = e;
++    }
++    for (cudaStream_t rs : release_rejoin_streams) cudaStreamDestroy(rs);
++    release_rejoin_streams.clear();
+     err = scheduler_err != cudaSuccess ? scheduler_err : worker_err;
++    if (err == cudaSuccess) err = rejoin_err;
+   }
+   if (err != cudaSuccess) return err;
+   {
+@@ -2619,6 +2743,120 @@ extern "C" cudaError_t wait_persistent_kernel() {
+   return err;
+ }
+ 
++// ---------------------------------------------------------------------------
++// B5: partial release of worker SMs (see worker_release.cuh for the protocol)
++// ---------------------------------------------------------------------------
++
++// Asks for k workers to leave. The ids actually requested are written to out_ids
++// (at most k; at most num_workers - num_local_schedulers can ever be released
++// because every scheduler keeps one live worker). They have left once
++// worker_states[id] == ParticipantState::RELEASED.
++extern "C" cudaError_t request_worker_release(int k, int *out_ids, int *out_n) {
++  std::lock_guard<std::mutex> lock(revocation_mutex);
++  *out_n = 0;
++  if (global_runtime_config.worker_release_req == nullptr || release_cmd_stream == nullptr) {
++    return cudaErrorInvalidResourceHandle;
++  }
++  if (global_runtime_config.num_gpus != 1 || !global_runtime_config.split_worker_scheduler) {
++    return cudaErrorNotSupported; // single GPU, split worker/scheduler kernels only
++  }
++  if (!persistent_kernel_running || revocation_requested) {
++    return cudaErrorInvalidValue;
++  }
++  if (k <= 0) {
++    return cudaSuccess;
++  }
++  int n = mirage::runtime::release_choose_workers(
++      global_runtime_config.num_workers,
++      global_runtime_config.num_local_schedulers,
++      k,
++      out_ids);
++  for (int i = 0; i < n; i++) {
++    release_req_shadow[out_ids[i]] = 1;
++  }
++  cudaError_t err = cudaMemcpyAsync(global_runtime_config.worker_release_req,
++                                    release_req_shadow.data(),
++                                    sizeof(int) * global_runtime_config.num_workers,
++                                    cudaMemcpyHostToDevice,
++                                    release_cmd_stream);
++  if (err != cudaSuccess) return err;
++  err = cudaStreamSynchronize(release_cmd_stream);
++  if (err == cudaSuccess) *out_n = n;
++  return err;
++}
++
++// Copies ParticipantState of every worker (ACTIVE=0, IDLE=1, STOPPED=3, RELEASED=4).
++extern "C" cudaError_t read_worker_states(int *out, int n) {
++  if (global_runtime_config.worker_states == nullptr || release_cmd_stream == nullptr ||
++      n < global_runtime_config.num_workers) {
++    return cudaErrorInvalidValue;
++  }
++  cudaError_t err = cudaMemcpyAsync(out, global_runtime_config.worker_states,
++                                    sizeof(int) * global_runtime_config.num_workers,
++                                    cudaMemcpyDeviceToHost, release_cmd_stream);
++  if (err != cudaSuccess) return err;
++  return cudaStreamSynchronize(release_cmd_stream);
++}
++
++// Brings released workers back: clears their request and cursor (in that order,
++// so the scheduler cannot publish again) and starts a worker for each slot from
++// its checkpoint. Only slots that are RELEASED are accepted.
++extern "C" cudaError_t rejoin_released_workers(int const *ids, int n) {
++  std::lock_guard<std::mutex> lock(revocation_mutex);
++  if (global_runtime_config.worker_release_req == nullptr || release_cmd_stream == nullptr) {
++    return cudaErrorInvalidResourceHandle;
++  }
++  if (!persistent_kernel_running || revocation_requested) {
++    return cudaErrorInvalidValue;
++  }
++  if (n <= 0) return cudaSuccess;
++  int nw = global_runtime_config.num_workers;
++  std::vector<int> states(nw);
++  cudaError_t err = cudaMemcpyAsync(states.data(), global_runtime_config.worker_states,
++                                    sizeof(int) * nw, cudaMemcpyDeviceToHost,
++                                    release_cmd_stream);
++  if (err != cudaSuccess) return err;
++  err = cudaStreamSynchronize(release_cmd_stream);
++  if (err != cudaSuccess) return err;
++  for (int i = 0; i < n; i++) {
++    if (ids[i] < 0 || ids[i] >= nw ||
++        states[ids[i]] != static_cast<int>(ParticipantState::RELEASED)) {
++      return cudaErrorInvalidValue; // a second thread on a live slot would corrupt its queue
++    }
++  }
++  for (int i = 0; i < n; i++) release_req_shadow[ids[i]] = 0;
++  err = cudaMemcpyAsync(global_runtime_config.worker_release_req,
++                        release_req_shadow.data(), sizeof(int) * nw,
++                        cudaMemcpyHostToDevice, release_cmd_stream);
++  if (err != cudaSuccess) return err;
++  for (int i = 0; i < n; i++) {
++    err = cudaMemsetAsync(global_runtime_config.worker_release_cursor + ids[i], 0,
++                          sizeof(unsigned long long), release_cmd_stream);
++    if (err != cudaSuccess) return err;
++    err = cudaMemsetAsync(global_runtime_config.worker_states + ids[i], 0,
++                          sizeof(int), release_cmd_stream); // ACTIVE
++    if (err != cudaSuccess) return err;
++  }
++  err = cudaMemcpyAsync(release_rejoin_ids, ids, sizeof(int) * n,
++                        cudaMemcpyHostToDevice, release_cmd_stream);
++  if (err != cudaSuccess) return err;
++  // the resets above must be visible before the worker starts
++  err = cudaStreamSynchronize(release_cmd_stream);
++  if (err != cudaSuccess) return err;
++  cudaStream_t rejoin_stream;
++  err = cudaStreamCreateWithFlags(&rejoin_stream, cudaStreamNonBlocking);
++  if (err != cudaSuccess) return err;
++  release_rejoin_streams.push_back(rejoin_stream);
++  RuntimeConfig rejoin_config = global_runtime_config;
++  rejoin_config.resume_mode = 1; // start from the worker's checkpoint
++  rejoin_config.worker_id_map = release_rejoin_ids;
++  worker_kernel<<<dim3(n, 1, 1),
++                  dim3(WORKER_NUM_THREADS, 1, 1),
++                  MAX_DYNAMIC_SHARED_MEMORY_SIZE,
++                  rejoin_stream>>>(rejoin_config);
++  return cudaGetLastError();
++}
++
+ extern "C" bool persistent_kernel_checkpoint_available() {
+   std::lock_guard<std::mutex> lock(revocation_mutex);
+   return persistent_kernel_checkpoint_valid;
+@@ -2633,6 +2871,16 @@ extern "C" void finalize_persistent_kernel() {
+   global_runtime_config.worker_checkpoints = nullptr;
+   gpu_free(global_runtime_config.worker_states);
+   global_runtime_config.worker_states = nullptr;
++  gpu_free(global_runtime_config.worker_release_req);
++  global_runtime_config.worker_release_req = nullptr;
++  gpu_free(global_runtime_config.worker_release_cursor);
++  global_runtime_config.worker_release_cursor = nullptr;
++  gpu_free(release_rejoin_ids);
++  release_rejoin_ids = nullptr;
++  for (cudaStream_t rs : release_rejoin_streams) cudaStreamDestroy(rs);
++  release_rejoin_streams.clear();
++  if (release_cmd_stream != nullptr) cudaStreamDestroy(release_cmd_stream);
++  release_cmd_stream = nullptr;
+   gpu_free(global_runtime_config.scheduler_states);
+   global_runtime_config.scheduler_states = nullptr;
+ 
+diff --git a/include/mirage/persistent_kernel/runtime_header.h b/include/mirage/persistent_kernel/runtime_header.h
+index d2fee62..f9c5f1f 100644
+--- a/include/mirage/persistent_kernel/runtime_header.h
++++ b/include/mirage/persistent_kernel/runtime_header.h
+@@ -420,7 +420,8 @@ enum class ParticipantState : int {
+   ACTIVE = 0,
+   IDLE = 1,
+   DRAINED = 2,
+-  STOPPED = 3
++  STOPPED = 3,
++  RELEASED = 4 // B5: worker left through a partial release (can rejoin)
+ };
+ 
+ struct RevocationControl {
+@@ -454,6 +455,10 @@ struct RuntimeConfig {
+   unsigned long long *scheduler_worker_queue_cursors;
+   int resume_mode;
+   int yield_mode; // 1 = stop workers at the next task boundary, 0 = drain queues
++  // B5 partial release (see worker_release.cuh)
++  int *worker_release_req;                      // [num_workers] host -> scheduler
++  unsigned long long *worker_release_cursor;    // [num_workers] scheduler -> worker
++  int *worker_id_map;                           // rejoin launch: blockIdx.x -> worker id
+ 
+   int num_workers, num_local_schedulers, num_remote_schedulers, num_graphs;
+   int num_gpus, my_gpu_id;
+diff --git a/include/mirage/persistent_kernel/worker_release.cuh b/include/mirage/persistent_kernel/worker_release.cuh
+new file mode 100644
+index 0000000..7346f3a
+--- /dev/null
++++ b/include/mirage/persistent_kernel/worker_release.cuh
+@@ -0,0 +1,217 @@
++// B5: per-worker "release" (partial yield) for the MPK persistent kernel.
++//
++// Goal: give K worker SMs back to the GPU (urgent work) while the remaining
++// workers and ALL scheduler warps keep running, and later bring the workers back.
++//
++// Why this is not the toy kernel's "first K workers to reach a boundary leave":
++// MPK has one task queue PER WORKER, and each scheduler warp is the only writer
++// of the queues of its own contiguous range of workers. A worker that simply
++// disappears would strand the tasks in its queue and keep receiving new ones.
++//
++// Protocol ("drain release"; nothing is ever moved between queues):
++//
++//   host:       worker_release_req[w] = 1                      (request)
++//   scheduler:  sees the request for a worker of ITS range, and only if the range
++//               keeps at least one other live worker, publishes
++//                   worker_release_cursor[w] = next_free_pos[w] + 1
++//               (its own write position: every task it ever queued for w lies below
++//               it) and from then on assigns nothing more to w.
++//   worker w:   keeps executing its queue in order. When everything below the
++//               cursor has been consumed it records its checkpoint, sets its state
++//               to RELEASED and exits -> its SM is free.
++//
++//   rejoin:     host clears req[w] and cursor[w] (= 0) and launches a worker for
++//               slot w that starts from the checkpoint (same path as resume). The
++//               scheduler sees cursor[w] == 0 and starts assigning to w again.
++//
++// Why no migration: workers execute their queue strictly in order and block on a
++// task's dependency event. Appending a stranded task to the END of another
++// worker's queue can put it behind a task that is waiting for that very task
++// (deadlock). Draining keeps every queue in its original, scheduler-chosen order.
++// Price: the release latency is the time to drain the worker's current queue.
++//
++// Everything here works on plain pointers so it can be unit-tested on the CPU
++// (see mpk/tests/release_protocol_sim.cpp); the MPK patch only calls these.
++
++#pragma once
++
++namespace mirage {
++namespace runtime {
++
++#if defined(__CUDA_ARCH__)
++__device__ __forceinline__ unsigned long long
++    rel_ld_acquire_u64(unsigned long long const *p) {
++  unsigned long long v;
++  asm volatile("ld.acquire.gpu.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
++  return v;
++}
++__device__ __forceinline__ void rel_st_release_u64(unsigned long long *p,
++                                                   unsigned long long v) {
++  asm volatile("st.release.gpu.u64 [%0], %1;" : : "l"(p), "l"(v) : "memory");
++}
++__device__ __forceinline__ int rel_ld_acquire_i32(int const *p) {
++  int v;
++  asm volatile("ld.acquire.gpu.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++  return v;
++}
++#else
++// Host build (CPU unit test, or the host pass of nvcc): GCC/Clang builtins.
++__device__ __forceinline__ unsigned long long
++    rel_ld_acquire_u64(unsigned long long const *p) {
++  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
++}
++__device__ __forceinline__ void rel_st_release_u64(unsigned long long *p,
++                                                   unsigned long long v) {
++  __atomic_store_n(p, v, __ATOMIC_RELEASE);
++}
++__device__ __forceinline__ int rel_ld_acquire_i32(int const *p) {
++  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
++}
++#endif
++
++// ---------------------------------------------------------------------------
++// Scheduler side
++// ---------------------------------------------------------------------------
++
++// Called by a scheduler warp's lane 0, often (every main-loop pass and every
++// idle-spin pass). Handles the workers [first, last) that this scheduler owns.
++//
++//   skipped[i]      local cache, true while worker first+i is released/being
++//                   released (cursor published). Rebuilt from global memory.
++//   next_free[i]    this scheduler's write position in worker first+i's queue
++//                   (the same array the scheduler already keeps).
++//   num_live        in/out: live (not skipped) workers in this range.
++//
++// Never publishes if that would leave the range without a live worker: a
++// scheduler with no live worker could not place the tasks of its events.
++template <typename Pos>
++__device__ __forceinline__ void
++    release_service_scheduler(int const *req,
++                              unsigned long long *cursor,
++                              int first,
++                              int last,
++                              Pos const *next_free,
++                              bool *skipped,
++                              int *num_live) {
++  int live = 0;
++  for (int w = first; w < last; w++) {
++    int const i = w - first;
++    unsigned long long c = rel_ld_acquire_u64(&cursor[w]);
++    if (c != 0) {
++      skipped[i] = true; // published earlier (or restored after a full resume)
++    } else {
++      skipped[i] = false; // never published, or the host cleared it (rejoin)
++    }
++    if (!skipped[i]) {
++      live++;
++    }
++  }
++  for (int w = first; w < last; w++) {
++    int const i = w - first;
++    if (skipped[i]) {
++      continue;
++    }
++    if (rel_ld_acquire_i32(&req[w]) != 0 && live > 1) {
++      // Publish AFTER all queue writes for w (same thread, program order), so
++      // every task ever queued for w lies below the cursor.
++      rel_st_release_u64(&cursor[w], (unsigned long long)next_free[i] + 1);
++      skipped[i] = true;
++      live--;
++    }
++  }
++  *num_live = live;
++}
++
++// Next worker after `cur` (round robin inside [first, last)) that is not
++// released. If everything were skipped (cannot happen: >= 1 live worker is
++// guaranteed) it returns `cur` unchanged.
++__device__ __forceinline__ int release_next_live_worker(int cur,
++                                                        int first,
++                                                        int last,
++                                                        bool const *skipped) {
++  int w = cur;
++  for (int step = 0; step < last - first; step++) {
++    w = (w == last - 1) ? first : w + 1;
++    if (!skipped[w - first]) {
++      return w;
++    }
++  }
++  return cur;
++}
++
++// The worker to use right now: `cur` itself if it is live, otherwise the next
++// live one. Used after a resume (checkpoint->next_worker may be released).
++__device__ __forceinline__ int release_current_live_worker(int cur,
++                                                           int first,
++                                                           int last,
++                                                           bool const *skipped) {
++  if (!skipped[cur - first]) {
++    return cur;
++  }
++  return release_next_live_worker(cur, first, last, skipped);
++}
++
++// ---------------------------------------------------------------------------
++// Worker side
++// ---------------------------------------------------------------------------
++
++// True when worker `w` must leave now: its release cursor is published and it
++// has consumed (loaded AND executed) everything below it. Call only when the
++// worker holds no loaded task (its local batch is exhausted), BEFORE looking at
++// the queue for more work (entries above the cursor, e.g. a terminate task
++// written later, must not keep a released worker alive).
++__device__ __forceinline__ bool release_worker_should_leave(
++    unsigned long long const *cursor, int w, unsigned long long consumed_pos) {
++  unsigned long long c = rel_ld_acquire_u64(&cursor[w]);
++  return c != 0 && consumed_pos == c - 1;
++}
++
++// ---------------------------------------------------------------------------
++// Host side: which workers to release
++// ---------------------------------------------------------------------------
++
++// Same split as get_first_last_ids() in persistent_kernel.cuh.
++inline void release_scheduler_range(int num_workers,
++                                    int num_schedulers,
++                                    int sid,
++                                    int *first,
++                                    int *last) {
++  int per = num_workers / num_schedulers;
++  int rem = num_workers % num_schedulers;
++  if (sid < rem) {
++    *first = (per + 1) * sid;
++    *last = *first + per + 1;
++  } else {
++    *first = per * sid + rem;
++    *last = *first + per;
++  }
++}
++
++// Picks up to k workers to release, spread evenly over the schedulers and never
++// the lowest-numbered worker of a range (so every scheduler keeps a live worker).
++// Returns the number of ids written to out_ids. The most that can be released is
++// num_workers - num_schedulers.
++inline int release_choose_workers(int num_workers,
++                                  int num_schedulers,
++                                  int k,
++                                  int *out_ids) {
++  int n = 0;
++  for (int rank = 0; n < k; rank++) {
++    bool any = false;
++    for (int s = 0; s < num_schedulers && n < k; s++) {
++      int f, l;
++      release_scheduler_range(num_workers, num_schedulers, s, &f, &l);
++      if (rank < (l - f) - 1) {
++        out_ids[n++] = l - 1 - rank;
++        any = true;
++      }
++    }
++    if (!any) {
++      break;
++    }
++  }
++  return n;
++}
++
++} // namespace runtime
++} // namespace mirage
+diff --git a/python/mirage/mpk/persistent_kernel.py b/python/mirage/mpk/persistent_kernel.py
+index 13008b0..9a3d355 100644
+--- a/python/mirage/mpk/persistent_kernel.py
++++ b/python/mirage/mpk/persistent_kernel.py
+@@ -179,6 +179,66 @@ static PyObject *request_revocation_func(PyObject *self, PyObject *args) {
+   Py_RETURN_NONE;
+ }
+ 
++static PyObject *request_worker_release_func(PyObject *self, PyObject *args) {
++  int k;
++  if (!PyArg_ParseTuple(args, "i", &k)) return NULL;
++  if (k < 0 || k > 4096) {
++    PyErr_SetString(PyExc_ValueError, "k out of range");
++    return NULL;
++  }
++  std::vector<int> ids(k > 0 ? k : 1);
++  int n = 0;
++  cudaError_t err = request_worker_release(k, ids.data(), &n);
++  if (err != cudaSuccess) {
++    PyErr_Format(PyExc_RuntimeError, "worker release request failed: %s",
++                 cudaGetErrorString(err));
++    return NULL;
++  }
++  PyObject *list = PyList_New(n);
++  for (int i = 0; i < n; i++) PyList_SET_ITEM(list, i, PyLong_FromLong(ids[i]));
++  return list;
++}
++
++static PyObject *worker_states_func(PyObject *self, PyObject *args) {
++  int n;
++  if (!PyArg_ParseTuple(args, "i", &n)) return NULL;
++  if (n < 1 || n > 4096) {
++    PyErr_SetString(PyExc_ValueError, "n out of range");
++    return NULL;
++  }
++  std::vector<int> st(n);
++  cudaError_t err = read_worker_states(st.data(), n);
++  if (err != cudaSuccess) {
++    PyErr_Format(PyExc_RuntimeError, "reading worker states failed: %s",
++                 cudaGetErrorString(err));
++    return NULL;
++  }
++  PyObject *list = PyList_New(n);
++  for (int i = 0; i < n; i++) PyList_SET_ITEM(list, i, PyLong_FromLong(st[i]));
++  return list;
++}
++
++static PyObject *rejoin_workers_func(PyObject *self, PyObject *args) {
++  PyObject *seq;
++  if (!PyArg_ParseTuple(args, "O", &seq)) return NULL;
++  PyObject *fast = PySequence_Fast(seq, "ids must be a sequence");
++  if (fast == NULL) return NULL;
++  Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
++  std::vector<int> ids(n > 0 ? n : 1);
++  for (Py_ssize_t i = 0; i < n; i++) {
++    ids[i] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(fast, i));
++  }
++  Py_DECREF(fast);
++  if (PyErr_Occurred()) return NULL;
++  cudaError_t err = rejoin_released_workers(ids.data(), (int)n);
++  if (err != cudaSuccess) {
++    PyErr_Format(PyExc_RuntimeError, "worker rejoin failed: %s",
++                 cudaGetErrorString(err));
++    return NULL;
++  }
++  Py_RETURN_NONE;
++}
++
+ static PyObject *wait_func(PyObject *self, PyObject *args) {
+   cudaError_t err;
+   Py_BEGIN_ALLOW_THREADS
+@@ -238,6 +298,9 @@ static PyMethodDef ModuleMethods[] = {
+   {"launch_func", launch_func, METH_VARARGS, "launch persistent kernel"},
+   {"resume_func", resume_func, METH_VARARGS, "resume persistent kernel"},
+   {"request_revocation_func", request_revocation_func, METH_NOARGS, "request persistent kernel revocation"},
++  {"request_worker_release_func", request_worker_release_func, METH_VARARGS, "release k workers (B5)"},
++  {"worker_states_func", worker_states_func, METH_VARARGS, "read worker ParticipantState values (B5)"},
++  {"rejoin_workers_func", rejoin_workers_func, METH_VARARGS, "rejoin released workers (B5)"},
+   {"wait_func", wait_func, METH_NOARGS, "wait for persistent kernel"},
+   {"checkpoint_available_func", checkpoint_available_func, METH_NOARGS, "check for a resumable checkpoint"},
+   {"finalize_func", finalize_func, METH_VARARGS, "finalize persistent kernel"},
+@@ -3437,6 +3500,9 @@ class PersistentKernel:
+         self.wait_func = getattr(mod, "wait_func")
+         self.checkpoint_available_func = getattr(mod, "checkpoint_available_func")
+         self.request_revocation_func = getattr(mod, "request_revocation_func")
++        self.request_worker_release_func = getattr(mod, "request_worker_release_func")
++        self.worker_states_func = getattr(mod, "worker_states_func")
++        self.rejoin_workers_func = getattr(mod, "rejoin_workers_func")
+         self.finalize_func = getattr(mod, "finalize_func")
+         self.load_i32_acquire = getattr(mod, "load_i32_acquire")
+         self.store_i32_release = getattr(mod, "store_i32_release")
+@@ -3574,6 +3640,9 @@ class PersistentKernel:
+         self.wait_func = getattr(mod, "wait_func")
+         self.checkpoint_available_func = getattr(mod, "checkpoint_available_func")
+         self.request_revocation_func = getattr(mod, "request_revocation_func")
++        self.request_worker_release_func = getattr(mod, "request_worker_release_func")
++        self.worker_states_func = getattr(mod, "worker_states_func")
++        self.rejoin_workers_func = getattr(mod, "rejoin_workers_func")
+         self.finalize_func = getattr(mod, "finalize_func")
+         self.load_i32_acquire = getattr(mod, "load_i32_acquire")
+         self.store_i32_release = getattr(mod, "store_i32_release")
+@@ -3697,6 +3766,42 @@ class PersistentKernel:
+             self._revocation_requested = was_requested
+             raise
+ 
++    # ---- B5: partial release of worker SMs -------------------------------
++    # Worker ParticipantState values: 0 ACTIVE, 1 IDLE, 3 STOPPED, 4 RELEASED.
++    RELEASED_STATE = 4
++
++    def release_workers(self, k: int) -> list:
++        """Ask k workers to leave; returns the worker ids asked (<= k).
++
++        Non-blocking. The workers' SMs are free once wait_for_released() says so.
++        At most num_workers - num_schedulers workers can be released.
++        """
++        if not self._kernel_running:
++            raise RuntimeError("persistent kernel is not running")
++        return list(self.request_worker_release_func(int(k)))
++
++    def worker_states(self) -> list:
++        return list(self.worker_states_func(int(self.num_workers)))
++
++    def wait_for_released(self, ids, timeout_s: float = 60.0) -> float:
++        """Block until all `ids` are RELEASED; returns the seconds it took."""
++        import time
++        t0 = time.perf_counter()
++        while True:
++            st = self.worker_states()
++            if all(st[i] == self.RELEASED_STATE for i in ids):
++                return time.perf_counter() - t0
++            if time.perf_counter() - t0 > timeout_s:
++                raise TimeoutError(f"workers not released after {timeout_s}s: "
++                                   f"{[(i, st[i]) for i in ids]}")
++            time.sleep(0.0005)
++
++    def rejoin_workers(self, ids) -> None:
++        """Give released workers back to the kernel (they continue from their checkpoint)."""
++        if not self._kernel_running:
++            raise RuntimeError("persistent kernel is not running")
++        self.rejoin_workers_func(list(ids))
++
+     def yield_kernel(self) -> None:
+         """Drain the persistent kernel and save a resumable in-memory checkpoint."""
+         self.request_revocation()
