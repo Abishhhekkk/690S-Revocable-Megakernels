@@ -16,3 +16,26 @@ Things to know:
 - Call `set_prompts()` before every launch. Without it, every launch after the first generates no tokens.
 - Worker counts in `--k-list` must divide the LM head into 64-row pieces (for example 16, 32, 48 or 96). Other counts crash with "misaligned address".
 - The batch-1 urgent kernel flips a near-tie token in about 2% of runs, with or without a yield, so compare urgent outputs by rate, not exactly.
+
+# D2: memory fit on a 40 GB A100
+
+`d2_memory/measure_fit.py` loads one background configuration together with the urgent kernel and the 16/32/48-worker urgent variants in a fresh process. It records device memory after each stage and checks that both kernels generate full output, that background output is deterministic, and that one yield cycle leaves background output unchanged. Each kernel is compiled in its own process, because a loaded MPK kernel keeps its device memory until the process exits.
+
+```bash
+cd part_d && mkdir -p results
+sbatch --constraint=a100-40g env/job_d2.sbatch
+EMULATE=39.39 sbatch env/job_d2.sbatch                             # 80 GB card, 40 GB visible
+CONFIGS="8,4096,4096 32,4096,4096" OUTDIR=results/d2_final sbatch env/job_d2.sbatch
+sbatch env/job_d2_pages.sbatch                                     # determinism vs KV pool size
+python tests/run_d2_fake.py                                        # CPU test against a fake MPK
+```
+
+Configs are `batch,max_seq,page_size[,min_pages]`. `KernelCfg.page_size` and `KernelCfg.min_pages` set the KV page size and pool size per kernel; the defaults (4096, 16) keep D1 unchanged.
+
+Things to know:
+
+- MPK runtime memory is about 1.77 GB per loaded kernel, independent of batch size and sequence length.
+- `max_num_batched_tokens` must be at most 32: the sm80 attention dispatch covers tokens x (q heads per kv head) up to 64 only.
+- `max_seq_length` must be at most 4096: the graph attaches 4096 rows of the RoPE tables.
+- Page size must be a multiple of 128 on A100. A 64-token urgent request needs one 128-token page (14 MB) instead of 16 pages of 4096 tokens (7 GB).
+- Background output was not deterministic in any run whose KV pool had 32 or more pages, and deterministic in every run with 16 or fewer. `job_d2_pages.sbatch` varies only the pool size to confirm this.

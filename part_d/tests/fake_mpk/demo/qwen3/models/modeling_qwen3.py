@@ -41,7 +41,7 @@ class _Layer:
 class _Inner:
     def __init__(self, max_num_pages):
         self.kv_plan = _Plan()
-        _, v = self.kv_plan.allocate_pool(None, max_num_pages)
+        self.kv_pool, v = self.kv_plan.allocate_pool(None, max_num_pages)
         self.kv_cache = (v[0]["k"], v[0]["v"])
         self.embed_tokens = _W(16, 8, seed=7)
         self.layers = [_Layer(i) for i in range(_Cfg.num_hidden_layers)]

@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(MIRAGE_HOME, "demo", "qwen3"))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import mirage as mi
-from models.modeling_qwen3 import Qwen3ForCausalLM
+from models.modeling_qwen3 import Qwen3ForCausalLM, plan_qwen3_kv_cache
 from transformers import AutoTokenizer
 from common.qwen3_graph import build_qwen3_graph
 
@@ -52,14 +52,18 @@ class KernelCfg:
     num_workers: int = 0
     num_schedulers: int = 0
     ignore_eos: bool = True
+    page_size: int = PAGE_SIZE
+    min_pages: int = 16
 
     def pages(self):
-        return max(16, self.batch * -(-self.max_seq // PAGE_SIZE))
+        return max(self.min_pages, self.batch * -(-self.max_seq // self.page_size))
 
 
 def kernel_dir(cache, cfg: KernelCfg, model_name):
     tag = (f"{cfg.name}__{model_name.split('/')[-1]}_b{cfg.batch}_t{cfg.batch_tokens}"
            f"_s{cfg.max_seq}_w{cfg.num_workers}_k{cfg.num_schedulers}")
+    if cfg.page_size != PAGE_SIZE or cfg.min_pages != 16:
+        tag += f"_p{cfg.page_size}_m{cfg.min_pages}"
     return os.path.join(cache, tag)
 
 
@@ -79,7 +83,7 @@ def load_shared(model_name="Qwen/Qwen3-1.7B", bg_cfg: KernelCfg = None) -> Share
     t0 = time.time()
     with torch.device("cuda"):
         model = Qwen3ForCausalLM.from_pretrained(
-            model_name, 1, max_num_pages=bg_cfg.pages(), page_size=PAGE_SIZE).to("cuda")
+            model_name, 1, max_num_pages=bg_cfg.pages(), page_size=bg_cfg.page_size).to("cuda")
     tok = AutoTokenizer.from_pretrained(model_name)
     h = model.config.hidden_size
     lm_head = torch.cat((model.lm_head.weight,
@@ -91,11 +95,14 @@ def load_shared(model_name="Qwen/Qwen3-1.7B", bg_cfg: KernelCfg = None) -> Share
 def allocate_kv_cache(shared: Shared, cfg: KernelCfg):
     m = shared.model.model
     c = shared.model.config
+    plan = m.kv_plan
+    if getattr(plan.groups[0], "block_size", cfg.page_size) != cfg.page_size:
+        plan = plan_qwen3_kv_cache(c, 1, cfg.page_size)
     entry = (c.num_key_value_heads, c.head_dim)
-    pool, views = m.kv_plan.allocate_pool(
+    pool, views = plan.allocate_pool(
         {g.spec_name: [("k", entry, torch.bfloat16), ("v", entry, torch.bfloat16)]
-         for g in m.kv_plan.groups}, max_num_pages=cfg.pages())
-    (gid,) = {g.group_id for g in m.kv_plan.groups}
+         for g in plan.groups}, max_num_pages=cfg.pages())
+    (gid,) = {g.group_id for g in plan.groups}
     return pool, (views[gid]["k"], views[gid]["v"])
 
 
@@ -134,7 +141,7 @@ class MPKKernel:
             num_workers=self.num_workers, num_local_schedulers=self.num_schedulers,
             num_remote_schedulers=0, max_seq_length=a.max_seq,
             max_num_batched_requests=a.batch, max_num_batched_tokens=a.batch_tokens,
-            max_num_pages=a.pages(), page_size=PAGE_SIZE,
+            max_num_pages=a.pages(), page_size=a.page_size,
             eos_token_id=-1 if a.ignore_eos else sh.model.config.eos_token_id,
             meta_tensors=self.meta, profiler_tensor=None, trace_name="",
             spec_decode_config=None, use_cutlass_kernel=True)
