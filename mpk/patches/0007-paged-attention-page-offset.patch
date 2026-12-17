@@ -1,0 +1,120 @@
+diff --git a/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_32_64.cuh b/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_32_64.cuh
+index 9d9eab1f..51b9c35d 100644
+--- a/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_32_64.cuh
++++ b/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_32_64.cuh
+@@ -111,21 +111,8 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl_32_64(
+   // num tokens = 8
+   // Load the paged KV indices into shared memory
+   __shared__ __align__(16) int page_indices[MAX_PAGES_PER_REQUEST];
+-#pragma unroll
+-  for (int i = threadIdx.x; i < num_pages * sizeof(int) / 16;
+-       i += NUM_THREADS) {
+-    __uint128_t const *src_ptr =
+-        reinterpret_cast<__uint128_t const *>(paged_kv_indices_buffer_ptr) + i;
+-    __uint128_t *dst_ptr = reinterpret_cast<__uint128_t *>(page_indices) + i;
+-    *dst_ptr = *src_ptr;
+-  }
+-  if (num_pages % (16 / sizeof(int)) != 0) {
+-    int tail_pages = num_pages % (16 / sizeof(int));
+-    int tail_offset = num_pages - tail_pages;
+-    for (int i = threadIdx.x; i < tail_pages; i += NUM_THREADS) {
+-      page_indices[tail_offset + i] =
+-          paged_kv_indices_buffer_ptr[first_page_pos + tail_offset + i];
+-    }
++  for (int i = threadIdx.x; i < num_pages; i += NUM_THREADS) {
++    page_indices[i] = paged_kv_indices_buffer_ptr[first_page_pos + i];
+   }
+   __syncthreads();
+ 
+diff --git a/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_32_64_split_kv.cuh b/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_32_64_split_kv.cuh
+index 014a7c78..0b98206b 100644
+--- a/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_32_64_split_kv.cuh
++++ b/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_32_64_split_kv.cuh
+@@ -150,21 +150,8 @@ __device__ __forceinline__ void
+   // num tokens = 8
+   // Load the paged KV indices into shared memory
+   __shared__ __align__(16) int page_indices[MAX_PAGES_PER_REQUEST];
+-#pragma unroll
+-  for (int i = threadIdx.x; i < num_pages * sizeof(int) / 16;
+-       i += NUM_THREADS) {
+-    __uint128_t const *src_ptr =
+-        reinterpret_cast<__uint128_t const *>(paged_kv_indices_buffer_ptr) + i;
+-    __uint128_t *dst_ptr = reinterpret_cast<__uint128_t *>(page_indices) + i;
+-    *dst_ptr = *src_ptr;
+-  }
+-  if (num_pages % (16 / sizeof(int)) != 0) {
+-    int tail_pages = num_pages % (16 / sizeof(int));
+-    int tail_offset = num_pages - tail_pages;
+-    for (int i = threadIdx.x; i < tail_pages; i += NUM_THREADS) {
+-      page_indices[tail_offset + i] =
+-          paged_kv_indices_buffer_ptr[first_page_pos + tail_offset + i];
+-    }
++  for (int i = threadIdx.x; i < num_pages; i += NUM_THREADS) {
++    page_indices[i] = paged_kv_indices_buffer_ptr[first_page_pos + i];
+   }
+   wg_sync<128>(CONSUMER_WARPGROUP_SYNC_BARRIER_ID);
+ 
+diff --git a/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_4_16.cuh b/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_4_16.cuh
+index 50dc7665..7141761a 100644
+--- a/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_4_16.cuh
++++ b/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_4_16.cuh
+@@ -111,25 +111,8 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl_4_16(
+   // We need to align the page_indices to 16 bytes because vectorized access is
+   // used
+   __shared__ __align__(16) int page_indices[MAX_PAGES_PER_REQUEST];
+-#pragma unroll
+-  for (int i = threadIdx.x; i < num_pages * sizeof(int) / 16;
+-       i += NUM_THREADS) {
+-    __uint128_t const *src_ptr =
+-        reinterpret_cast<__uint128_t const *>(paged_kv_indices_buffer_ptr) + i;
+-    __uint128_t *dst_ptr = reinterpret_cast<__uint128_t *>(page_indices) + i;
+-    *dst_ptr = *src_ptr;
+-  }
+-  if (num_pages % (16 / sizeof(int)) != 0) {
+-    int tail_pages = num_pages % (16 / sizeof(int));
+-    int tail_offset = num_pages - tail_pages;
+-    for (int i = threadIdx.x; i < tail_pages; i += NUM_THREADS) {
+-      page_indices[tail_offset + i] =
+-          paged_kv_indices_buffer_ptr[first_page_pos + tail_offset + i];
+-      // if(threadIdx.x == 0){
+-      //   printf("page_indices[%d] = %d, %d, %d\n", tail_offset + i,
+-      //   page_indices[tail_offset + i], first_page_pos, tail_offset, i);
+-      // }
+-    }
++  for (int i = threadIdx.x; i < num_pages; i += NUM_THREADS) {
++    page_indices[i] = paged_kv_indices_buffer_ptr[first_page_pos + i];
+   }
+   __syncthreads();
+ 
+diff --git a/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_4_16_split_kv.cuh b/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_4_16_split_kv.cuh
+index ecf7da6e..df40084f 100644
+--- a/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_4_16_split_kv.cuh
++++ b/include/mirage/persistent_kernel/tasks/ampere/multitoken_paged_attention_4_16_split_kv.cuh
+@@ -138,25 +138,8 @@ __device__ __forceinline__ void
+   int kv_cache_offset = PARTITION_KV ? kv_idx * SEQ_LEN : 0;
+ 
+   __shared__ __align__(16) int page_indices[MAX_PAGES_PER_REQUEST];
+-#pragma unroll
+-  for (int i = threadIdx.x; i < num_pages * sizeof(int) / 16;
+-       i += NUM_THREADS) {
+-    __uint128_t const *src_ptr =
+-        reinterpret_cast<__uint128_t const *>(paged_kv_indices_buffer_ptr) + i;
+-    __uint128_t *dst_ptr = reinterpret_cast<__uint128_t *>(page_indices) + i;
+-    *dst_ptr = *src_ptr;
+-  }
+-  if (num_pages % (16 / sizeof(int)) != 0) {
+-    int tail_pages = num_pages % (16 / sizeof(int));
+-    int tail_offset = num_pages - tail_pages;
+-    for (int i = threadIdx.x; i < tail_pages; i += NUM_THREADS) {
+-      page_indices[tail_offset + i] =
+-          paged_kv_indices_buffer_ptr[first_page_pos + tail_offset + i];
+-      // if(threadIdx.x == 0){
+-      //   printf("page_indices[%d] = %d, %d, %d\n", tail_offset + i,
+-      //   page_indices[tail_offset + i], first_page_pos, tail_offset, i);
+-      // }
+-    }
++  for (int i = threadIdx.x; i < num_pages; i += NUM_THREADS) {
++    page_indices[i] = paged_kv_indices_buffer_ptr[first_page_pos + i];
+   }
+   wg_sync<128>(CONSUMER_WARPGROUP_SYNC_BARRIER_ID);
+ 

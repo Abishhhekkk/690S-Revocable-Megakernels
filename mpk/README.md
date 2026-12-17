@@ -8,6 +8,7 @@ Our changes to [MPK](https://github.com/mirage-project/mirage), kept as patches 
 4. task-boundary yield
 5. partial yield
 6. per-task execution log
+7. fix for the paged-attention page index offset (requests with 4 or more KV pages read request 0's pages)
 
 ## Setup
 
