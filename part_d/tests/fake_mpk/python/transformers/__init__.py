@@ -5,6 +5,8 @@ class _Enc:
 
 class _Tok:
     def __call__(self, texts, **kw):
+        if isinstance(texts, str):
+            return _Enc([1 + (ord(c) % 200) for c in texts] or [1])
         return _Enc([[1 + (ord(c) % 200) for c in t] or [1] for t in texts])
 
     def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, **kw):
