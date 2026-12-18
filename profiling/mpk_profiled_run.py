@@ -6,6 +6,8 @@ import sys
 
 import numpy as np
 
+USAGE = "usage: python profiling/mpk_profiled_run.py <stem> <demo.py> [demo args...]"
+
 SCHED_OFFSET = 192000
 
 
@@ -70,7 +72,7 @@ def install_export(stem):
 
 def main():
     if len(sys.argv) < 3:
-        sys.exit(__doc__)
+        sys.exit(USAGE)
     stem, demo = sys.argv[1], os.path.abspath(sys.argv[2])
     install_export(stem)
     sys.path.insert(0, os.path.dirname(demo))

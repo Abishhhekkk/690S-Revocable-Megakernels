@@ -6,6 +6,8 @@ import time
 
 import numpy as np
 
+USAGE = "usage: python profiling/a3_yield_test.py run <out_stem> --yields N --gap-ms G --pause-ms P -- <run_batch_perf.py> [args...]\n       python profiling/a3_yield_test.py compare <ref_stem> <stem> [<stem> ...]"
+
 
 def run(stem, yields, gap_ms, pause_ms, script, script_args, random_gap=False, prompt_len=1):
     import random
@@ -116,11 +118,11 @@ def compare(ref, stems):
 
 def main():
     if len(sys.argv) < 3:
-        sys.exit(__doc__)
+        sys.exit(USAGE)
     if sys.argv[1] == "compare":
         sys.exit(0 if compare(sys.argv[2], sys.argv[3:]) else 1)
     if sys.argv[1] != "run" or "--" not in sys.argv:
-        sys.exit(__doc__)
+        sys.exit(USAGE)
     i = sys.argv.index("--")
     import argparse
     ap = argparse.ArgumentParser()

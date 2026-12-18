@@ -174,7 +174,7 @@ def check(records, graph, tolerance_ns=0):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
+    ap = argparse.ArgumentParser(
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("log", help="task_log.bin")
     ap.add_argument("graph", help="task_graph.json")
