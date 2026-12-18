@@ -230,7 +230,7 @@ def summarize(meta, reqs):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description="Generate a reproducible request schedule.")
     ap.add_argument("config", nargs="?", help="JSON config, or a preset name from workload/configs")
     ap.add_argument("-o", "--out", help="output JSONL (default: print summary only)")
     ap.add_argument("--seed", type=int)

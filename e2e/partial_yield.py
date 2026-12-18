@@ -185,7 +185,7 @@ def cmd_run(a):
         bg.resume()
         return True, (time.perf_counter() - t0) * 1000
 
-    results = {"P1": [], "P2": [], "P3": [], "F": []}
+    results = {"P1": [], "P2": [], "P3": [], "F": [], "I": []}
     for trial in range(a.trials):
         stage(bgk, bg_rows)
         t0 = time.perf_counter()
@@ -245,11 +245,35 @@ def cmd_run(a):
         results["F"].append(dict(yielded=yielded, yield_ms=y_ms, urgent_latency_ms=(t_done - t_arr) * 1000,
                                  urgent_identical=urk.outputs() == R["urgent_full_ref"],
                                  **check_rows(out, ref, det_rows)))
+
+        stage(bgk, bg_rows)
+        bg.launch()
+        delay()
+        t_arr = time.perf_counter()
+        s0 = int(bgk.step.cpu().max())
+        while int(bgk.step.cpu().max()) == s0 and not bg.done():
+            pass
+        wait_ms = (time.perf_counter() - t_arr) * 1000
+        yielded, y_ms = bgk.yield_now()
+        if yielded:
+            stage(urk, ur_rows)
+            urk.run()
+            t_done = time.perf_counter()
+            bg.resume()
+        else:
+            t_done = time.perf_counter()
+        out = finish_bg()
+        results["I"].append(dict(yielded=yielded, iter_wait_ms=wait_ms, yield_ms=y_ms,
+                                 urgent_latency_ms=(t_done - t_arr) * 1000,
+                                 urgent_identical=urk.outputs() == R["urgent_full_ref"],
+                                 **check_rows(out, ref, det_rows)))
         print(f"trial {trial}: P1 rel {results['P1'][-1]['release_ms']:.2f} ms ok={results['P1'][-1]['identical']} | "
               f"P2 ok={results['P2'][-1]['identical']} | "
               f"P3 urgent {results['P3'][-1]['urgent_latency_ms']:.1f} ms, bg {results['P3'][-1]['bg_tok_s_during_urgent']:.0f} tok/s, "
               f"ok={results['P3'][-1]['identical']}/{results['P3'][-1]['urgent_identical']} | "
-              f"F urgent {results['F'][-1]['urgent_latency_ms']:.1f} ms ok={results['F'][-1]['identical']}", flush=True)
+              f"F urgent {results['F'][-1]['urgent_latency_ms']:.1f} ms ok={results['F'][-1]['identical']} | "
+              f"I urgent {results['I'][-1]['urgent_latency_ms']:.1f} ms (wait {results['I'][-1]['iter_wait_ms']:.2f}) "
+              f"ok={results['I'][-1]['identical']}", flush=True)
 
     R["trials"] = results
 
@@ -270,6 +294,12 @@ def cmd_run(a):
     S["P3_restore_ms_median"] = med(r["restore_ms"] for r in results["P3"])
     S["F_urgent_ms_median"] = med(r["urgent_latency_ms"] for r in results["F"] if r["yielded"])
     S["F_urgent_identical"] = f"{sum(r['urgent_identical'] for r in results['F'] if r['yielded'])}/{sum(r['yielded'] for r in results['F'])}"
+    S["I_identical"] = f"{sum(r['identical'] for r in results['I'])}/{len(results['I'])}"
+    S["I_urgent_ms_median"] = med(r["urgent_latency_ms"] for r in results["I"] if r["yielded"])
+    S["I_iter_wait_ms_median"] = med(r["iter_wait_ms"] for r in results["I"])
+    S["I_iter_wait_ms_max"] = max(r["iter_wait_ms"] for r in results["I"])
+    S["I_urgent_identical"] = f"{sum(r['urgent_identical'] for r in results['I'] if r['yielded'])}/{sum(r['yielded'] for r in results['I'])}"
+    S["F_yield_ms_median"] = med(r["yield_ms"] for r in results["F"] if r["yielded"])
     S["bg_alone_tok_s"] = R["bg_alone_tok_s"]
     S["urgent_small_alone_ms"] = R["urgent_small_alone_ms"]
     S["urgent_full_alone_ms"] = R["urgent_full_alone_ms"]

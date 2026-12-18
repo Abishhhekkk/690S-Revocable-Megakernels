@@ -12,17 +12,22 @@ Overhead (Qwen3-1.7B batch 8 and Qwen3-8B batch 1, 30 runs each, up to 100 yield
 
 Urgent request arriving during an 8B background batch:
 
-| policy | urgent latency | background tok/s |
+| policy | urgent latency | background tok/s while urgent runs |
 |---|---|---|
-| urgent alone on the GPU | 638 ms | - |
-| stream priority (stock MPK) | 9381 ms | 616 (urgent waits for the batch to finish) |
-| static SM split | 1217 ms | 380 |
-| full yield | 639 ms | 0 while urgent runs |
-| partial yield | 1181 ms | 359 while urgent runs |
+| urgent alone on the GPU | 642 ms | - |
+| stream priority (stock MPK) | 9479 ms | 558 (urgent waits for the batch to finish) |
+| static SM split | 1223 ms | 382 (450 when alone, vs 609 with the full GPU) |
+| yield at the next decode step (iteration boundary) | 645 ms | 0 |
+| yield at the next task (ours) | 642 ms | 0 |
+| partial yield (ours) | 1191 ms | 361 |
+
+On 1.7B the same comparison gives 1726 ms for stream priority, 325 ms for the static split, 213 ms for iteration-boundary yield, 211 ms for task-boundary yield, and 303 ms for partial yield. Waiting for the end of the decode step adds only about 2.5–3 ms, because MPK decode steps are short.
 
 On 1.7B, MPK decodes at about 1730 tok/s, compared with 865 tok/s for Hugging Face with torch.compile.
 
 Repeated-yield robustness: 140 random yields over 3 runs, about 5.7M tasks per run. The task log showed no lost or duplicated tasks, and the output matched the run with no yields.
+
+Known issue: partial yield sometimes changes the background output when the background keeps running on fewer workers until the batch ends. This happened in 3 of 10 runs on 1.7B in one job, after 23 of 23 correct runs before. The B5 branch shows the same behaviour, and the changed token is not a near-tie, so it isn't rounding. The cause is still unknown. Full yield doesn't have this problem.
 
 Known issue: in drain mode (`MPK_YIELD_MODE=drain`), 100 back-to-back yields can hang. Task mode, which is the default, does not have this problem.
 

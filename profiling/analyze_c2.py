@@ -6,6 +6,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+USAGE = "usage: python profiling/analyze_c2.py results/c2-<jobid>"
+
 SCHED_MIN_ID = 200
 
 
@@ -130,7 +132,7 @@ def summarize_timing(run):
 
 def main():
     if len(sys.argv) != 2:
-        sys.exit(__doc__)
+        sys.exit(USAGE)
     run = Path(sys.argv[1])
     md = [f"# C2 profiling summary: {run.name}\n"]
     cfg = run / "config.txt"

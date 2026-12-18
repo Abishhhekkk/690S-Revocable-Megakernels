@@ -5,6 +5,8 @@ import sys
 
 import torch
 
+USAGE = "usage: python profiling/check_batch_outputs.py <run_batch_perf.py> [its args...]"
+
 captured = {}
 
 
@@ -23,7 +25,7 @@ def prefix_match(a, b):
 
 def main():
     if len(sys.argv) < 2:
-        sys.exit(__doc__)
+        sys.exit(USAGE)
     script = os.path.abspath(sys.argv[1])
     sys.path.insert(0, os.path.dirname(script))
     sys.argv = [script] + sys.argv[2:]
