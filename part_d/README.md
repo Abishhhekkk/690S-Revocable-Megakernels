@@ -17,25 +17,6 @@ Things to know:
 - Worker counts in `--k-list` must divide the LM head into 64-row pieces (for example 16, 32, 48 or 96). Other counts crash with "misaligned address".
 - The batch-1 urgent kernel flips a near-tie token in about 2% of runs, with or without a yield, so compare urgent outputs by rate, not exactly.
 
-<<<<<<< HEAD
-# D4: prior-work preemption on MPK
-
-`d4_baselines/prior_work.py` measures preemption schemes from prior work on the same setup as `e2e/baselines.py` (same prompts, kernel configs and trial method: one urgent request arriving 5 to 60% into the background batch).
-
-- `kill`: REEF-style kill and restart. The background kernel is stopped at once, its progress is dropped, the urgent request runs, and the background batch restarts from the beginning. The kernel reload needed to drop the checkpoint is timed separately and excluded, so this is the best case for kill and restart.
-- `storm`: Poisson urgent arrivals during one background batch, kill and restart against yield and resume on the same arrival schedule. Reports background completion time against arrival rate.
-- `killproc`: the background runs in its own process, which is killed with SIGKILL. The urgent request runs in a second process that already has its kernel loaded, then a new background process starts. Reports time until the GPU is free, restart cost and lost work.
-- `timeslice`: background and urgent kernels in two processes, so the GPU time-slices between them. `--mps` labels a run with the MPS daemon started by the job.
-
-```bash
-cd part_d && mkdir -p results
-sbatch env/job_d4.sbatch                                                      # Qwen3-1.7B
-MODEL=Qwen/Qwen3-8B SEQ=1024 sbatch --constraint=a100-80g env/job_d4.sbatch   # 8B; two processes need 80 GB
-python tests/run_d4_fake.py                                                   # CPU test against a fake MPK
-```
-
-`kill` and `storm` run each trial (and each storm rate and policy) in its own process: reloading a background kernel inside one process keeps the previous kernel's device memory, which ran out after 8 reloads on a 40 GB card. In `storm`, kill and restart stops after `--max-restarts` (default 12) and is reported as not finishing. `timeslice` and `killproc` load the weights once per process. `timeslice` records a trial as hung if the urgent request has not finished after `--hang-s` (default 60 s), then kills the background process and continues.
-=======
 # D2: memory fit on a 40 GB A100
 
 `d2_memory/measure_fit.py` loads one background configuration together with the urgent kernel and the 16/32/48-worker urgent variants in a fresh process. It records device memory after each stage and checks that both kernels generate full output, that background output is deterministic, and that one yield cycle leaves background output unchanged. Each kernel is compiled in its own process, because a loaded MPK kernel keeps its device memory until the process exits.
@@ -59,4 +40,37 @@ Things to know:
 - Page size must be a multiple of 128 on A100. A 64-token urgent request needs one 128-token page (14 MB) instead of 16 pages of 4096 tokens (7 GB).
 - Page size 4096 keeps every request on one page (max_seq <= 4096). Smaller pages hit an MPK bug, fixed by `mpk/patches/0007` but not yet re-tested on the GPU: in the four `tasks/ampere/multitoken_paged_attention_*` kernels (`4_16`, `32_64` and their `split_kv` versions), the 16-byte copy of the page indices into shared memory reads from the start of `paged_kv_indices_buffer` instead of `first_page_pos`. Every request except request 0 with 4 or more pages reads request 0's page indices, so outputs diverge across runs once requests reach their 4th page. Batch 1 and requests with 1 to 3 pages are not affected. KV pool size has no effect (`job_d2_pages.sbatch`: pools of 8 to 64 pages all deterministic).
 - Batch 32 (32 x 4096, one page per request) was also not deterministic across runs. This is not explained by the page-index bug and is still open. Batches 8 and 16 were deterministic.
->>>>>>> origin/main
+
+# D4: Prior-Work Preemption on MPK
+
+Existing GPU preemption either discards work (REEF-style kill and restart) or shares the GPU in time (hardware time-slicing). However, a megakernel holds every SM for the whole batch, so neither applies cleanly. We measure both on MPK against full yield with `d4_baselines/prior_work.py`, using the trial method of `e2e/baselines.py` (one urgent request arriving 5 to 60% into the background batch).
+
+1. `kill`: the background stops at once, its progress is dropped, and the batch restarts after the urgent request. The kernel reload is excluded, so this is the best case.
+2. `killproc`: the background process is killed with SIGKILL; the urgent request runs in a second, preloaded process.
+3. `timeslice`: background and urgent kernels run in two processes and the GPU time-slices between them (`--mps` with the MPS daemon).
+4. `storm`: Poisson urgent arrivals during one batch, kill and restart against yield and resume.
+
+```bash
+cd part_d && mkdir -p results
+sbatch env/job_d4.sbatch
+python tests/run_d4_fake.py
+```
+
+**Setup.** Qwen3-1.7B on A100; background batch 8 (about 2.2 s alone); urgent request 210 to 235 ms alone, depending on the node; 10 trials for kill and MPS, 6 for time-slicing. Ratios are against the standalone urgent latency measured in the same run.
+
+| method | urgent latency (vs alone) | preemption delay | background cost |
+|---|---|---|---|
+| full yield (D1) | 210 ms (1.00x) | 0.08 ms | paused during the urgent request; output identical |
+| kill and restart, in process | 213 ms (1.01x) | 0.06 ms | 592 ms of work lost; batch 1.37x slower |
+| kill and restart, process kill | 548 ms | 300 ms until the GPU is free | 38 s restart; batch 17x slower |
+| time-slicing | 535 ms (2.3x) | none | 822 vs 1558 tok/s during the urgent request; batch 1.12x slower |
+| time-slicing with MPS | 1905 ms (8x) | waits for the batch (10/10) | none |
+
+| urgent arrivals | batch slowdown, yield and resume | batch slowdown, kill and restart |
+|---|---|---|
+| 1/s | 1.10x | does not finish (12 restarts) |
+| 2/s | 1.76x | does not finish (12 restarts) |
+
+**Results.** Full yield serves the urgent request at its standalone latency without losing background work. Kill and restart matches that latency but discards a median 592 ms of progress; at one arrival per second or more, the batch never completes, whereas yield and resume finishes 1.10x to 1.76x slower. Killing the process frees the GPU only after 300 ms and costs a 38 s restart. Time-slicing raises urgent latency 2.3x, and with MPS the urgent request waits for the whole batch.
+
+**Limitations.** `kill` stops the background with MPK's yield, so its 0.06 ms stop is a best case; `killproc` is the real kill. Time-slicing hung in 1 of 6 trials. All modes use Qwen3-1.7B, on a mix of A100 40 GB PCIe and 80 GB SXM4 nodes.
