@@ -1,0 +1,97 @@
+{
+  "model": "Qwen/Qwen3-1.7B",
+  "gpu": "A100-SXM4-80GB",
+  "num_workers": 96,
+  "urgent": {
+    "step_ms": {
+      "value": 3.3781,
+      "source": "fitted from urgent_full_alone_ms in py_w16_r18_p24.json, py_w32_r36_p24.json, py_w40_r48_p24.json, py_w40_r48_p56.json, py_w40_r48_p8.json"
+    },
+    "prefill_tokens_per_step": {
+      "value": 8,
+      "source": "urgent kernel max_num_batched_tokens"
+    },
+    "launch_ms": {
+      "value": 13.9144,
+      "source": "fitted intercept"
+    },
+    "slowdown_by_workers": {
+      "value": {
+        "96": 1.0,
+        "16": 2.6128,
+        "32": 1.5303,
+        "40": 1.4325
+      },
+      "source": "(P3_urgent_ms - release - reset) / urgent_full_alone_ms: urgent on the released SMs while background runs, py_w16_r18_p24.json, py_w32_r36_p24.json, py_w40_r48_p24.json, py_w40_r48_p56.json, py_w40_r48_p8.json"
+    },
+    "slowdown_alone_by_workers": {
+      "value": {
+        "96": 1.0,
+        "16": 2.2044,
+        "32": 1.2843,
+        "40": 1.2125
+      },
+      "source": "urgent_small_alone_ms / urgent_full_alone_ms, py_w16_r18_p24.json, py_w32_r36_p24.json, py_w40_r48_p24.json, py_w40_r48_p56.json, py_w40_r48_p8.json"
+    }
+  },
+  "background": {
+    "batch": 8,
+    "batch_ms": {
+      "value": 2223.1,
+      "source": "8 x 480 tokens at measured tok/s, py_w40_r48_p8.json"
+    },
+    "tok_s": {
+      "value": 1727.29,
+      "source": "py_w40_r48_p8.json"
+    }
+  },
+  "full_yield": {
+    "yield_ms": {
+      "value": 0.076,
+      "source": "measured D1 (40 yields)"
+    },
+    "resume_ms": {
+      "value": 0.07,
+      "source": "measured D1"
+    }
+  },
+  "partial_yield": {
+    "options": {
+      "value": [
+        {
+          "workers": 16,
+          "release": 18
+        },
+        {
+          "workers": 32,
+          "release": 36
+        },
+        {
+          "workers": 40,
+          "release": 48
+        }
+      ],
+      "source": "py_w16_r18_p24.json, py_w32_r36_p24.json, py_w40_r48_p24.json, py_w40_r48_p56.json, py_w40_r48_p8.json"
+    },
+    "release_ms": {
+      "value": 2.0778,
+      "source": "median P3_release_ms, py_w16_r18_p24.json, py_w32_r36_p24.json, py_w40_r48_p24.json, py_w40_r48_p56.json, py_w40_r48_p8.json"
+    },
+    "restore_ms": {
+      "value": 0.1258,
+      "source": "median P3_restore_ms, py_w16_r18_p24.json, py_w32_r36_p24.json, py_w40_r48_p24.json, py_w40_r48_p56.json, py_w40_r48_p8.json"
+    },
+    "bg_fraction_exponent": {
+      "value": 0.79,
+      "source": "estimate: bg throughput fraction = ((96 - released)/96)^x, x fitted to 8B README (359/616 tok/s at 48 released)"
+    },
+    "bg_fraction_by_release": {
+      "value": {
+        "18": 0.7094,
+        "36": 0.606,
+        "48": 0.584
+      },
+      "source": "P3 bg tok/s during urgent / alone, py_w16_r18_p24.json, py_w32_r36_p24.json, py_w40_r48_p24.json, py_w40_r48_p56.json, py_w40_r48_p8.json"
+    }
+  }
+}

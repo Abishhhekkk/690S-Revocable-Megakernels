@@ -40,3 +40,34 @@ Things to know:
 - Page size must be a multiple of 128 on A100. A 64-token urgent request needs one 128-token page (14 MB) instead of 16 pages of 4096 tokens (7 GB).
 - Page size 4096 keeps every request on one page (max_seq <= 4096). Smaller pages hit an MPK bug, fixed by `mpk/patches/0007` but not yet re-tested on the GPU: in the four `tasks/ampere/multitoken_paged_attention_*` kernels (`4_16`, `32_64` and their `split_kv` versions), the 16-byte copy of the page indices into shared memory reads from the start of `paged_kv_indices_buffer` instead of `first_page_pos`. Every request except request 0 with 4 or more pages reads request 0's page indices, so outputs diverge across runs once requests reach their 4th page. Batch 1 and requests with 1 to 3 pages are not affected. KV pool size has no effect (`job_d2_pages.sbatch`: pools of 8 to 64 pages all deterministic).
 - Batch 32 (32 x 4096, one page per request) was also not deterministic across runs. This is not explained by the page-index bug and is still open. Batches 8 and 16 were deterministic.
+
+# D3: Deadline-Aware Yield Policy
+
+An urgent request can wait for the background batch, take the whole GPU with a full yield, or run on SMs freed by a partial yield. However, no single action is best: waiting costs over one second, full yield stops the background, and partial yield slows the urgent request by 1.4x to 3.4x. To address this, we introduce SlackPolicy, which selects an action per request from its deadline slack and size.
+
+**Key Idea.** SlackPolicy spends deadline slack on background throughput. It predicts the time to first token (TTFT) of each action (`none`, `partial<w>`, `full`) from a measured cost table, keeps the actions that meet the request's deadline and those of queued urgent requests, and selects the one that costs the background the fewest tokens. `fit_costs.py` builds the cost table from `e2e/partial_yield.py` runs, and `simulate.py` replays `workload/gen.py` schedules.
+
+```bash
+cd part_d && mkdir -p results
+MPK_A3=~/mirage-a6 sbatch env/job_d3_costs.sbatch
+MPK_A3=~/mirage-a6 MODEL=Qwen/Qwen3-8B sbatch env/job_d3_costs.sbatch
+python d3_policy/simulate.py --costs d3_policy/costs_8b_measured.json --rates 0.25 1 --deadline-ms 100 250
+```
+
+**Setup.** A100 80 GB; Qwen3-1.7B (background batch 8) and Qwen3-8B (background batch 1), max_seq 512; urgent request with a 24-token prompt and 80 tokens; 30 trials per size.
+
+| | Qwen3-1.7B | Qwen3-8B |
+|---|---|---|
+| partial-yield release, median | 2.1 ms | 7.2 ms |
+| urgent time on 16 / 32 / 40 workers, vs full GPU | 2.61x / 1.53x / 1.43x | 3.35x / 1.92x / 1.85x |
+| background throughput with 18 / 36 / 48 SMs released | 71% / 61% / 58% | 65% / 57% / 55% |
+
+| model, rate, TTFT deadline | deadlines met: full yield / SlackPolicy | background throughput: full yield / SlackPolicy |
+|---|---|---|
+| 1.7B, 0.25/s, 100 ms | 100% / 99.3% | 0.981 / 0.989 |
+| 1.7B, 1/s, 100 ms | 98.5% / 96.8% | 0.919 / 0.929 |
+| 8B, 1/s, 250 ms | 88.1% / 87.9% | 0.769 / 0.769 |
+
+**Results.** On Qwen3-1.7B, SlackPolicy uses partial yield when the deadline has slack and keeps up to 1% more background throughput. On Qwen3-8B, it selects full yield for nearly every request, because partial yield slows the urgent request by 1.85x or more. No action meets a 50 ms TTFT deadline on 8B: the urgent kernel's launch (24.5 ms) and prefill (three 10.6 ms steps) already exceed it.
+
+**Limitations.** Releasing 48 SMs alters the 1.7B background output in up to 5 of 30 runs (18 SMs: 30/30 identical). The 8B background output varies even without yields, so its exact-match check is empty. SlackPolicy runs in simulation and does not yet drive a live serving loop. Offline MPK runs a batch in one launch, so `none` waits for the whole batch.
