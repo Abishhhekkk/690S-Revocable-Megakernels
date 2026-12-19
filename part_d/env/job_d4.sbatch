@@ -42,7 +42,7 @@ python d4_baselines/prior_work.py compile "${ARGS[@]}"
 
 for m in $MODES; do
   case $m in
-    kill)      echo; echo "========== kill and restart (in process, instant stop)"
+    kill)      echo; echo "========== kill and restart (in process, stopped by yield)"
                run kill kill "${ARGS[@]}" --trials "$TRIALS" --out "$OUT/kill.json" ;;
     storm)     echo; echo "========== repeated arrivals: kill-restart vs yield-resume"
                run storm storm "${ARGS[@]}" --out "$OUT/storm.json" ;;

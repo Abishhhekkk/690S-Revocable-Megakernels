@@ -85,21 +85,73 @@ sbatch env/job_d4.sbatch
 python tests/run_d4_fake.py
 ```
 
-**Setup.** Qwen3-1.7B on A100; background batch 8 (about 2.2 s alone); urgent request 210 to 235 ms alone, depending on the node; 10 trials for kill and MPS, 6 for time-slicing. Ratios are against the standalone urgent latency measured in the same run.
+**Setup.** One A100 80 GB. Qwen3-1.7B with background batch 8 (2.2 s alone) and Qwen3-8B with background batch 1 (5.4 s alone); sequence 512, prompt 32. The urgent kernel runs to its 80-token limit: 211 ms (1.7B) and 642 ms (8B) alone. 10 trials per mode and 5 for process kill; a time-slicing run stops at its first hang (6 trials on 1.7B, 3 over two jobs on 8B). Ratios are against the standalone urgent latency in the same run.
 
-| method | urgent latency (vs alone) | preemption delay | background cost |
-|---|---|---|---|
-| full yield (D1) | 210 ms (1.00x) | 0.08 ms | paused during the urgent request; output identical |
-| kill and restart, in process | 213 ms (1.01x) | 0.06 ms | 592 ms of work lost; batch 1.37x slower |
-| kill and restart, process kill | 548 ms | 300 ms until the GPU is free | 38 s restart; batch 17x slower |
-| time-slicing | 535 ms (2.3x) | none | 822 vs 1558 tok/s during the urgent request; batch 1.12x slower |
-| time-slicing with MPS | 1905 ms (8x) | waits for the batch (10/10) | none |
+| method | 1.7B urgent (vs alone) | 1.7B background cost | 8B urgent (vs alone) | 8B background cost |
+|---|---|---|---|---|
+| full yield (D1) | 211 ms (1.00x) | none; output identical | 642 ms (1.00x) | none |
+| kill and restart, in process | 213 ms (1.01x) | 593 ms lost; batch 1.36x | 644 ms (1.00x) | 1441 ms lost; batch 1.39x |
+| kill and restart, process kill | 662 ms (3.14x) | 11.6 s restart; batch 6.81x | 979 ms (1.53x) | 11.0 s restart; batch 3.56x |
+| time-slicing | 474 ms (2.25x); 1 of 6 trials hung | batch 1.12x | 2 of 3 trials hung; 1446 ms in the other | - |
+| time-slicing with MPS | 1715 ms (8.17x) | none | 4306 ms (6.72x) | none |
 
-| urgent arrivals | batch slowdown, yield and resume | batch slowdown, kill and restart |
-|---|---|---|
-| 1/s | 1.10x | does not finish (12 restarts) |
-| 2/s | 1.76x | does not finish (12 restarts) |
+| urgent arrivals (Poisson) | 1.7B yield and resume | 1.7B kill and restart | 8B yield and resume | 8B kill and restart |
+|---|---|---|---|---|
+| 0.25/s | 1.00x | 1.00x | 1.00x | 1.00x |
+| 0.5/s | 1.00x | 1.00x | 1.12x | failed (out of GPU memory) |
+| 1/s | 1.10x | does not finish (12 restarts) | 2.66x | failed (out of GPU memory) |
+| 2/s | 1.76x | does not finish (12 restarts) | does not finish (time cap) | failed (out of GPU memory) |
 
-**Results.** Full yield serves the urgent request at its standalone latency without losing background work. Kill and restart matches that latency but discards a median 592 ms of progress; at one arrival per second or more, the batch never completes, whereas yield and resume finishes 1.10x to 1.76x slower. Killing the process frees the GPU only after 300 ms and costs a 38 s restart. Time-slicing raises urgent latency 2.3x, and with MPS the urgent request waits for the whole batch.
+**Results.** Full yield serves the urgent request at its standalone latency without losing background work. In-process kill matches that latency but discards 593 ms (1.7B) and 1441 ms (8B) of progress per arrival; at one arrival per second or more, the 1.7B batch never completes, whereas yield and resume finishes 1.10x to 1.76x slower. Killing the process costs an 11 s restart. Time-slicing raises urgent latency 2.25x on 1.7B and hangs on 8B, and with MPS the urgent request waits for the batch (8.17x and 6.72x).
 
-**Limitations.** `kill` stops the background with MPK's yield, so its 0.06 ms stop is a best case; `killproc` is the real kill. Time-slicing hung in 1 of 6 trials. All modes use Qwen3-1.7B, on a mix of A100 40 GB PCIe and 80 GB SXM4 nodes.
+**Limitations.** `kill` stops the background with MPK's yield and excludes the reload, so it is a best case; `killproc` is the real kill. Each `kill` reload leaks about one kernel of GPU memory (about 8.5 GB on 8B) until the process exits, so the 8B storm runs out of GPU memory from 0.5/s. An earlier run on A100 40 GB PCIe nodes gave higher process-kill numbers (548 ms, 38 s restart); the table uses the 80 GB runs.
+
+# D5: Live Serving Evaluation
+
+D5 runs the yield policies in the live serving loop. `e2e/run_e2e.py` gains TTFT and deadline accounting, a `partial` policy (the urgent request runs on SMs released with partial yield) and a `slack` policy (D3's `SlackPolicy` with the measured cost tables in `d3_policy/costs_*_measured.json`). Urgent requests arrive from `workload/gen.py`: Poisson at 0.25, 0.5, 1 and 2 req/s, and the bursty preset. Each setting runs for 60 s with 3 seeds; requests are pooled over seeds.
+
+```bash
+cd part_d && mkdir -p results
+bash env/submit_d5.sh                                   # 1.7B and 8B: smoke run, then one array task per seed
+MODEL=Qwen/Qwen3-8B sbatch --array=0-2 env/job_d5.sbatch  # one model by hand
+python d5_eval/analyze.py results/d5_Qwen3-1.7B           # summary table and summary.csv
+sbatch env/job_d5_check.sbatch                          # background-output check against the original loop
+python tests/run_d5_fake.py                             # CPU test against a fake MPK
+```
+
+`job_d5.sbatch` skips runs whose JSON already exists, so a requeued or failed array task resumes where it stopped. Defaults: deadline 100 ms and partial-yield urgent kernels of 16 and 32 workers (18 and 36 released SMs) on 1.7B; deadline 250 ms and 32 workers on 8B.
+
+**Setup.** One A100 80 GB; Qwen3-1.7B background batch 8 and Qwen3-8B background batch 1, sequence 512, prompt 32. The deadline is on time to first token (TTFT). `wait` lets the batch finish, `preempt` is full yield, `partial` releases 36 SMs to a 32-worker urgent kernel, and `slack` chooses per request.
+
+| 1.7B, deadline 100 ms | wait | full yield | partial | slack |
+|---|---|---|---|---|
+| deadline met, 0.25/s | 2.6% | 97.4% | 97.4% | 87.2% |
+| deadline met, 0.5/s | 4.6% | 90.8% | 88.5% | 81.6% |
+| deadline met, 1/s | 2.3% | 86.6% | 76.2% | 76.7% |
+| deadline met, 2/s | 1.4% | 76.1% | 58.6% | 70.4% |
+| deadline met, bursty | 0.0% | 61.6% | 42.5% | 42.5% |
+| TTFT p50, 0.25 to 2/s | 0.99 to 1.40 s | 24 to 33 ms | 36 to 58 ms | 38 to 45 ms |
+| background tok/s vs wait | 1.000 | 0.990 to 1.001 | 1.006 to 1.096 | 1.005 to 1.016 |
+
+| 8B, deadline 250 ms | wait | full yield | partial | slack |
+|---|---|---|---|---|
+| deadline met, 0.25/s | 2.6% | 94.9% | 79.5% | 87.2% |
+| deadline met, 0.5/s | 0.0% | 81.6% | 55.2% | 74.7% |
+| deadline met, 1/s | 1.7% | 58.1% | 20.3% | 46.5% |
+| deadline met, 2/s | 0.0% | 11.3% | 1.1% | 2.0% |
+| deadline met, bursty | 0.0% | 32.9% | 21.9% | 21.9% |
+| background tok/s vs wait, 1/s | 1.000 | 0.952 | 0.867 | 0.937 |
+
+**Results.** Full yield meets at least as many deadlines as any other policy in every setting: 76 to 97% on 1.7B against 1 to 5% for `wait`, with background throughput within 1% of `wait`. Partial yield raises 1.7B background throughput by up to 9.6% but meets fewer deadlines, and on 8B at 1/s it loses on both: the 32-worker urgent kernel is 1.92x slower, which pushes urgent load past the GPU's capacity. On 8B at 2/s, urgent work alone exceeds the GPU's capacity (0.64 s per request at 2 req/s), so no policy keeps up.
+
+**Things to know.**
+
+- The urgent kernel runs to its 80-token sequence limit, not to the workload's output length, so each urgent request takes 211 ms (1.7B) or 642 ms (8B) at full GPU.
+- `slack` never meets more deadlines than full yield. It picks the action with the lowest predicted background cost among those predicted to meet the deadline, so it often chooses partial yield (72 of 172 requests on 1.7B at 1/s), which serves the urgent request more slowly than full yield.
+- Background batches are not always identical to an uninterrupted run in the live loop, including in the original loop without D5's changes (`job_d5_check.sbatch`: same node, 3 seeds, 1.7B at 2/s and 8B at 0.5/s):
+
+| loop | 1.7B wait | 1.7B full yield | 8B wait | 8B full yield |
+|---|---|---|---|---|
+| original `run_e2e.py` | 56/56 | 47/53 | 11/24 | 5/24 |
+| D5, no partial-yield kernels | 55/55 | 50/53 | 5/24 | 3/23 |
+| D5, partial-yield kernels loaded | 52/55 | 50/53 | 0/24 | 4/24 |
