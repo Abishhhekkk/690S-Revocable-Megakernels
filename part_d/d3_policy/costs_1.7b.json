@@ -1,0 +1,29 @@
+{
+  "model": "Qwen/Qwen3-1.7B",
+  "gpu": "A100-SXM4-80GB",
+  "num_workers": 96,
+  "urgent": {
+    "step_ms": {"value": 3.57, "source": "measured: urgent alone 210.7 ms for 59 steps (24-token prompt in 3 chunks + 56 tokens), D4 job"},
+    "prefill_tokens_per_step": {"value": 8, "source": "urgent kernel max_num_batched_tokens"},
+    "launch_ms": {"value": 0.3, "source": "estimate"},
+    "slowdown_by_workers": {"value": {"96": 1.0, "48": 1.13, "40": 1.19, "32": 1.28, "16": 2.22},
+                            "source": "measured D1 T6 for 48/32/16 workers; 40 interpolated"}
+  },
+  "background": {
+    "batch": 8,
+    "batch_ms": {"value": 2220.0, "source": "measured: background alone, batch 8, seq 512, prompt 32, D4 job"},
+    "tok_s": {"value": 1729.6, "source": "measured, D4 job"}
+  },
+  "full_yield": {
+    "yield_ms": {"value": 0.076, "source": "measured D1 (40 yields)"},
+    "resume_ms": {"value": 0.07, "source": "measured D1"}
+  },
+  "partial_yield": {
+    "options": {"value": [{"workers": 16, "release": 18}, {"workers": 32, "release": 36}, {"workers": 40, "release": 48}],
+                "source": "urgent kernel workers + ceil(workers/8) scheduler SMs must fit in the released SMs (<= 48); 40/48 as in e2e/partial_yield.py"},
+    "release_ms": {"value": 0.5, "source": "estimate: toy kernel 0.26-0.9 ms (docs/B2_B3_B4.md)"},
+    "restore_ms": {"value": 0.15, "source": "estimate: restore = full yield + resume"},
+    "bg_fraction_exponent": {"value": 0.79,
+                             "source": "estimate: bg throughput fraction = ((96 - released)/96)^x, x fitted to 8B README (359/616 tok/s at 48 released)"}
+  }
+}

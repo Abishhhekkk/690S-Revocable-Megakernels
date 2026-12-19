@@ -1,0 +1,27 @@
+{
+  "model": "Qwen/Qwen3-8B",
+  "gpu": "A100-80GB",
+  "num_workers": 96,
+  "urgent": {
+    "step_ms": {"value": 10.81, "source": "measured: README, urgent alone 638 ms for 59 steps"},
+    "prefill_tokens_per_step": {"value": 8, "source": "urgent kernel max_num_batched_tokens"},
+    "launch_ms": {"value": 0.3, "source": "estimate"},
+    "slowdown_by_workers": {"value": {"96": 1.0, "40": 1.85},
+                            "source": "measured: README partial yield 1181 ms vs 638 ms alone (40 workers)"}
+  },
+  "background": {
+    "batch": 8,
+    "batch_ms": {"value": 12883.0, "source": "derived: 8 x 992 tokens at 616 tok/s (README, seq 1024)"},
+    "tok_s": {"value": 616.0, "source": "measured: README"}
+  },
+  "full_yield": {
+    "yield_ms": {"value": 0.1, "source": "measured: README, yield + resume 0.19 ms on 8B"},
+    "resume_ms": {"value": 0.09, "source": "measured: README"}
+  },
+  "partial_yield": {
+    "options": {"value": [{"workers": 40, "release": 48}], "source": "only size measured on 8B"},
+    "release_ms": {"value": 0.5, "source": "estimate"},
+    "restore_ms": {"value": 0.19, "source": "estimate: restore = full yield + resume"},
+    "bg_fraction_exponent": {"value": 0.79, "source": "fitted: 359/616 tok/s at 48 released (README)"}
+  }
+}
